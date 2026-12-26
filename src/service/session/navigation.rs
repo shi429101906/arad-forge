@@ -718,6 +718,19 @@ mod string_table_tests {
     }
 
     #[test]
+    fn encoding_switch_cancels_the_previous_table_even_when_the_codepage_matches() {
+        let (mut session, tx, active) = held_decode();
+        let codec = session.string_tables.waiting_codec.unwrap();
+        session.set_fixed_encoding(codec.base).unwrap();
+        assert_eq!(active.strong_count(), 0);
+        tx.send(prepare_table("a.str", b"obsolete", codec, || true).unwrap())
+            .unwrap();
+        assert!(session.poll_string_tables().is_none());
+        assert!(session.string_tables.cache.is_empty());
+        assert!(session.loading_string_table());
+    }
+
+    #[test]
     fn rapid_switches_keep_one_slot_and_only_start_the_last_request() {
         let (mut session, tx, active) = held_decode();
         session.refresh_selected_file().unwrap();

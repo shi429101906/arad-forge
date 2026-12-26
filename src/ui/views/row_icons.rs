@@ -211,7 +211,7 @@ pub(crate) struct RowIcons {
     packs: Option<Weak<ImagePackLibrary>>,
     revision: u64,
     cursor: usize,
-    encoding: String,
+    encoding_revision: u64,
     pending: Option<PendingPreviews>,
     visible: Vec<String>,
     rows: HashMap<String, FilePreview>,
@@ -241,7 +241,7 @@ impl RowIcons {
             _ => false,
         };
         let source_changed =
-            !self.source.ptr_eq(&source) || self.encoding != session.detected_encoding_label;
+            !self.source.ptr_eq(&source) || self.encoding_revision != session.encoding_revision;
         let history = &session.history;
         let revision = history.revision();
         let cursor = history.cursor;
@@ -288,7 +288,7 @@ impl RowIcons {
         if all_rows_changed || !packs_match {
             self.source = source;
             self.packs = packs;
-            self.encoding.clone_from(&session.detected_encoding_label);
+            self.encoding_revision = session.encoding_revision;
             self.invalidate_pending();
             self.rows.clear();
             self.insertion_order.clear();
