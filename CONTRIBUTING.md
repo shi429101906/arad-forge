@@ -52,7 +52,9 @@ cargo doc --locked --no-deps --document-private-items --no-default-features
 
 改 Rust 时，定向测试不能替代两套检查。逐项确认成功，失败先修复；[rustfmt.toml](rustfmt.toml) 指定 Unix 换行，不能把格式失败当作换行警告忽略。若格式化会改到他人的在途工作，先隔离自己的改动再检查。
 
-发往 `main` 的 PR 和 `main` 上的推送会运行 Windows CI。Clippy 使用 Cargo 的 `dev` 配置检查全特性和无 GUI 两套目标。打开 PR 的 Checks，选择 Rust Clippy (Windows x64)，可查看各项结果、源码诊断和完整日志。
+Windows CI 只在手动触发时运行。创建或更新 PR、合并到 `main` 都不会自动启动检查。有仓库写入权限的维护者可在 **Actions → Windows CI → Run workflow** 中选择要检查的分支，再点击 **Run workflow**。检查仓库内的 PR 时，选择 PR 的源分支，结果对应运行时该分支的最新提交，不是与 `main` 的模拟合并结果。
+
+在该次运行的 **Rust Clippy (Windows x64)** 中查看格式检查、全特性和无 GUI 两套 Clippy 结果。需要下载验证包时，请改用 [Windows Release](docs/release.md#构建与验收)。
 
 `--document-private-items` 让内部实现模块也参与文档检查。需要把程序交给他人测试时，按[本地构建与交付检查](docs/release.md)准备独立副本。
 

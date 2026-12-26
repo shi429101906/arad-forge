@@ -1,10 +1,7 @@
 name: Windows CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +27,7 @@ jobs:
           build-warnings: ''
           cache-bin: false
           cache-on-failure: false
-          cache-save-if: ${{ github.event_name == 'push' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
         continue-on-error: true
