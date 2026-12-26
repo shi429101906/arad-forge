@@ -12,6 +12,8 @@ jobs:
   build:
     name: Build Windows x64 (GUI)
     runs-on: windows-latest
+    outputs:
+      zip_name: ${{ steps.package_name.outputs.zip_name }}
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -23,6 +25,26 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-msvc
+      - name: Resolve Windows ZIP name
+        id: package_name
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $version = ($metadata.packages | Where-Object name -eq 'arad-forge').version
+          if (!$version) { throw 'Missing arad-forge package version' }
+
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $label = $env:GITHUB_REF_NAME
+            if ($label -cnotmatch "^v$([regex]::Escape($version))(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$") {
+              throw "Expected a release tag for v$version, optionally followed by a suffix such as -hotfix.1"
+            }
+          } else {
+            $label = "v$version-$($env:GITHUB_SHA.Substring(0, 12))"
+          }
+          $zip = "arad-forge-windows-x64-$label.zip"
+          "ZIP_NAME=$zip" >> $env:GITHUB_ENV
+          "zip_name=$zip" >> $env:GITHUB_OUTPUT
       - name: Build GUI
         shell: pwsh
         env:
@@ -60,14 +82,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'UPX integrity check failed' }
       - name: Package GUI
         shell: pwsh
-        run: Compress-Archive -Path dist/* -DestinationPath arad-forge-windows-x64.zip -Force
+        run: Compress-Archive -Path dist/* -DestinationPath $env:ZIP_NAME -Force
       - name: Verify ZIP notices and smoke-test GUI
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = 'arad-forge-windows-x64.zip'
           $out = Join-Path $env:RUNNER_TEMP 'arad-forge-zip-check'
-          Expand-Archive -LiteralPath $zip -DestinationPath $out -Force
+          Expand-Archive -LiteralPath $env:ZIP_NAME -DestinationPath $out -Force
           Get-ChildItem -LiteralPath $out -Recurse -File | ForEach-Object {
             Write-Host ("ZIP: " + [IO.Path]::GetRelativePath($out, $_.FullName))
           }
@@ -100,7 +121,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           archive: false
-          path: arad-forge-windows-x64.zip
+          path: ${{ env.ZIP_NAME }}
           if-no-files-found: error
           retention-days: 30
 
@@ -109,20 +130,22 @@ jobs:
     needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    env:
+      ZIP_NAME: ${{ needs.build.outputs.zip_name }}
     permissions:
       contents: write
     steps:
       - name: Download GUI artifact
         uses: actions/download-artifact@v8
         with:
-          name: arad-forge-windows-x64.zip
+          name: ${{ env.ZIP_NAME }}
           skip-decompress: true
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           target_commitish: ${{ github.sha }}
-          files: arad-forge-windows-x64.zip
+          files: ${{ env.ZIP_NAME }}
           fail_on_unmatched_files: true
           generate_release_notes: true
       - name: Verify published release download
@@ -131,9 +154,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          expected=$(sha256sum arad-forge-windows-x64.zip | cut -d ' ' -f 1)
+          expected=$(sha256sum "$ZIP_NAME" | cut -d ' ' -f 1)
           mkdir -p downloaded
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern arad-forge-windows-x64.zip --dir downloaded
-          actual=$(sha256sum downloaded/arad-forge-windows-x64.zip | cut -d ' ' -f 1)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ZIP_NAME" --dir downloaded
+          actual=$(sha256sum "downloaded/$ZIP_NAME" | cut -d ' ' -f 1)
           test "$expected" = "$actual"
           echo "Release ZIP SHA256: $actual"
