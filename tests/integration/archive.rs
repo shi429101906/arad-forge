@@ -118,10 +118,7 @@ fn greed_plain_text_roundtrips_both_alphabets_and_all_direction_masks() {
         TextCodec, decode_text_fast, decode_text_file, encode_text_file,
     };
 
-    let codec = TextCodec {
-        base: TextEncoding::JP,
-        comment: TextEncoding::JP,
-    };
+    let codec = TextCodec::mixed(TextEncoding::JP, TextEncoding::JP);
     let path = "map/example.map";
     let raw = b"// [greed] `comment`\r\n[GrEeD]\r\n`\xa6\xab\xa6\xda\xa6\xdb\xa6\xde\xa6\xd9\xa6\xbb\xa6\xdd\xa6\xe1\r\n \xa6\xdc\xa6\xe0\xa6\xc0\xa6\xe4\xa6\xdf\xa6\xe2\xa6\xe3\xa6\xb6`\r\n[name]\r\n`\xa6\xab`\r\n";
     let shown = decode_text_file(path, raw, codec);
@@ -502,6 +499,73 @@ fn legacy_skill_preview_resolves_current_string_table() {
     assert_named_search(&source, skill, "连击");
     drop(source);
     std::fs::remove_file(input).unwrap();
+}
+
+#[test]
+fn fixed_encoding_reloads_inline_and_linked_titles_in_classic_and_legacy() {
+    use arad_forge::core::catalog::annotations::FileNoteSource;
+    use arad_forge::core::text::mixed::encode_text_file;
+    use arad_forge::service::WorkspaceSession;
+
+    let direct = "equipment/a.equ";
+    let linked = "equipment/b.equ";
+    let table = "equipment/equipment.chn.str";
+    let raw = TextEncoding::KR.encode("[name] `청색 샌들`\r\n");
+    let korean = TextEncoding::KR.encode("key>샌들\r\n");
+    let chinese = TextEncoding::CN.encode("key>凉鞋\r\n");
+    let files: &[(&str, &[u8])] = &[
+        (direct, &raw),
+        (linked, b"[name] <3::key>\r\n"),
+        (table, &chinese),
+        ("equipment/equipment.kor.str", &korean),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.pvf");
+    std::fs::write(&path, legacy_text_pack(files)).unwrap();
+    for source in [
+        Source::open(&path, EncodingChoice::Fixed(TextEncoding::CN)).unwrap(),
+        Source::Classic(ClassicPack::from_memory_files(
+            b"test".to_vec(),
+            1,
+            CLASSIC_XOR_KEY,
+            TextEncoding::CN,
+            files,
+        )),
+    ] {
+        let mut session = WorkspaceSession::new_ephemeral();
+        session.load_source_sync(source);
+        session.annotations.left.show_file_notes = true;
+        session.annotations.left.file_note_source = FileNoteSource::NativeOnly;
+        session.select_file(direct).unwrap();
+        for (encoding, title, value) in [
+            (TextEncoding::CN, "没祸 击甸", "凉鞋"),
+            (TextEncoding::KR, "청색 샌들", "샌들"),
+            (TextEncoding::CN, "没祸 击甸", "凉鞋"),
+        ] {
+            let doc = session.set_fixed_encoding(encoding).unwrap();
+            assert!(doc.text.contains(title), "{}", doc.text);
+            assert_eq!(
+                session.resolve_string_link(3, "key").as_deref(),
+                Some(value)
+            );
+            for (path, expected) in [(direct, title), (linked, value)] {
+                assert_eq!(
+                    session.resolve_tree_file_note(path, &mut 1).0.as_deref(),
+                    Some(expected)
+                );
+            }
+            let source = session.source_clone().unwrap();
+            let source = source.read().unwrap();
+            assert_eq!(source.text_codec().comment, encoding);
+            assert_named_search(&source, direct, title);
+            assert_eq!(source.script_name(linked).as_deref(), Some(value));
+            assert_eq!(source.read_file(direct), raw);
+            assert_eq!(
+                encode_text_file(direct, &doc.text, source.text_codec(), &raw).unwrap(),
+                raw
+            );
+        }
+    }
 }
 
 #[test]
@@ -2089,10 +2153,7 @@ fn decorated_legacy_direction_codes_keep_their_language_keys_and_inline_notes() 
     use arad_forge::core::script::{buffer::TextBuffer, dungeon, structure, syntax};
     use arad_forge::core::text::mixed::{TextCodec, decode_text_file, encode_text_file};
     let raw = b"[greed]\r\n`\xa1\xbaLan\xa1\xbbfor japan_12:\xa6\xbb \xa6\xda`\r\n[greed]\r\n`\xa6\xe0 \xa6\xda // note\r\n \xa6\xbb \xa6\xd9`\r\n[value] 1";
-    let codec = TextCodec {
-        base: TextEncoding::KR,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
     let path = "example.map";
     let shown = decode_text_file(path, raw, codec).text;
     assert!(shown.contains("for japan_12:FF BB"));

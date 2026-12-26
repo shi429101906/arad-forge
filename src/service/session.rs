@@ -654,7 +654,10 @@ impl WorkspaceSession {
             self.source_info_cache = guard.source_info();
             self.detected_encoding_label = new_enc.short_name().to_owned();
         }
+        self.encoding_idx = new_enc.index() + 1;
         self.encoding_revision = self.encoding_revision.wrapping_add(1);
+        #[cfg(feature = "gui")]
+        self.string_tables.clear();
         self.search_result = None;
         self.file_name_cache.clear();
         self.logs

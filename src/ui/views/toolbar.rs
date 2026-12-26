@@ -886,7 +886,7 @@ impl AradForgeApp {
                 }
                 return;
             }
-            self.session.encoding_idx = choice;
+            self.jobs.discard_search_result();
             let new_enc = TextEncoding::from_index(choice - 1);
             let doc = self.session.set_fixed_encoding(new_enc);
             self.diagnostics.outcome(
@@ -897,6 +897,9 @@ impl AradForgeApp {
                     crate::service::diagnostics::Field::Label(new_enc.short_name()),
                 )],
             );
+            self.media.row_icons.prepare(&self.session);
+            self.dialogs.lst_code_cache.clear();
+            self.tag_filter_cache = None;
             self.game_data.invalidate_source();
             self.sync_editor_document(doc);
         }

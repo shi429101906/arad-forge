@@ -1983,10 +1983,7 @@ mod tests {
     #[test]
     fn utf16_script_number_search_uses_complete_signed_operands() {
         use crate::core::text::TextEncoding;
-        let codec = TextCodec {
-            base: TextEncoding::UTF8,
-            comment: TextEncoding::UTF8,
-        };
+        let codec = TextCodec::mixed(TextEncoding::UTF8, TextEncoding::UTF8);
         let bytes: Vec<_> = "\u{feff}[bonus] +120\r[name] `1200` // 12"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)

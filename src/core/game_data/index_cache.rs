@@ -25,7 +25,7 @@ use super::{ConditionKind, Entry, Icon, QuestSummary, SkillLearning};
 
 // Bump magic on any wire format change, and `INDEX_SCHEMA_VERSION` on extractor/table changes.
 const MAGIC_INDEX_V3: &[u8; 8] = b"AFPVFI\0\x03";
-const INDEX_SCHEMA_VERSION: u32 = 2;
+const INDEX_SCHEMA_VERSION: u32 = 3;
 const SLOTS: u64 = 16;
 const HEADER_LEN: usize = 8 + 8 + 4 + 4; // magic + slot_id + payload_crc32 + uncompressed_len
 const MAX_SNAPSHOT_BYTES: usize = 96 * 1024 * 1024;

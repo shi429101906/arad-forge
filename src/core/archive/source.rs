@@ -1764,17 +1764,11 @@ impl Source {
 
     pub fn text_codec(&self) -> TextCodec {
         match self {
-            Self::Classic(p) => TextCodec {
-                base: p.encoding,
-                comment: p.comment_encoding,
-            },
+            Self::Classic(p) => p.text_codec(),
             Self::Legacy(a) => a.text_codec(),
             _ => {
                 let enc = self.effective_encoding();
-                TextCodec {
-                    base: enc,
-                    comment: enc,
-                }
+                TextCodec::for_archive(enc, enc, self.is_encoding_auto())
             }
         }
     }

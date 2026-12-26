@@ -51,6 +51,7 @@ use crate::core::archive::search::{
 };
 use crate::core::archive::source::SearchRequest;
 use crate::core::text::encoding::{EncodingChoice, TextEncoding};
+use crate::core::text::mixed::TextCodec;
 
 pub(crate) use crypto::aes128_ecb;
 pub use crypto::{aes256_cbc_decrypt_zero_iv, aes256_cbc_encrypt_zero_iv, aes256_encrypt_block};
@@ -886,6 +887,10 @@ impl ProtectedArchive {
         })
     }
 
+    fn str_codec(&self) -> TextCodec {
+        TextCodec::for_archive(self.ansi_encoding, self.ansi_encoding, self.encoding_auto)
+    }
+
     fn decode_str_file(&self, path: &str) -> Option<String> {
         self.decode_str_checked(path, Default::default())
     }
@@ -898,7 +903,7 @@ impl ProtectedArchive {
                 path,
                 raw,
                 rec.data_type == 3,
-                self.ansi_encoding,
+                self.str_codec(),
                 self.repairs_korean_text(),
                 cancel,
             )
@@ -944,7 +949,7 @@ impl ProtectedArchive {
                         &raw,
                         rec.data_type as i32,
                         |idx| self.resolve_string(idx),
-                        self.ansi_encoding,
+                        self.str_codec(),
                     );
                     if !parsed.is_empty() {
                         pairs = parsed;
@@ -984,7 +989,7 @@ impl ProtectedArchive {
                     path,
                     edited,
                     is_utf16_type3,
-                    self.ansi_encoding,
+                    self.str_codec(),
                     hashes,
                     cancel,
                 );
@@ -1001,7 +1006,7 @@ impl ProtectedArchive {
                     });
             }
         }
-        scan_str_groups(by_group, self.ansi_encoding, cancel, |group| {
+        scan_str_groups(by_group, self.str_codec(), cancel, |group| {
             self.read_body_checked(group, cancel).ok()
         });
         results

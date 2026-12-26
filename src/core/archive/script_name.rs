@@ -109,10 +109,7 @@ pub fn extract_plain_text_script_name(
     extract_plain_text_script_name_at(
         "",
         raw,
-        TextCodec {
-            base: base_enc,
-            comment: comment_enc,
-        },
+        TextCodec::mixed(base_enc, comment_enc),
         |id, key| strview?.lookup_title(id, key),
     )
 }

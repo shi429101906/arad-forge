@@ -70,10 +70,7 @@ fn preview_commit_share_diagnostics_bytes_and_atomicity() {
 
 #[test]
 fn korean_symbol_rows_with_hangul_and_big5_counterexamples() {
-    let codec = TextCodec {
-        base: TextEncoding::KR,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
     let mut checked = [0usize; 5];
     for lead in 0xA5u8..=0xA9 {
         for trail in 0xA1u8..=0xFE {
@@ -229,10 +226,7 @@ fn localized_str_still_detects_a_second_encoding_late_in_the_table() {
         TextEncoding::KR.encode(&korean),
     ]
     .concat();
-    let codec = TextCodec {
-        base: TextEncoding::KR,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
     assert_eq!(
         decode_text_fast("mixed.chn.str", &raw, codec),
         format!("{chinese}{korean}")
@@ -241,10 +235,7 @@ fn localized_str_still_detects_a_second_encoding_late_in_the_table() {
 
 #[test]
 fn damaged_shift_jis_literal_keeps_readable_kana_and_original_bytes() {
-    let codec = TextCodec {
-        base: TextEncoding::KR,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
     let mut raw = b"[name] `".to_vec();
     raw.extend(TextEncoding::JP.encode("ブルマァ"));
     raw.extend([0x83, 0x7f]);
@@ -270,10 +261,7 @@ fn damaged_shift_jis_literal_keeps_readable_kana_and_original_bytes() {
 #[test]
 fn mixed_text_preserves_equal_lines_with_distinct_raw_bytes_when_edited() {
     let path = "equipment/test.equ";
-    let codec = TextCodec {
-        base: TextEncoding::KR,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
     let line = "공격력 증가 스킬 아이템 장비 설명";
     let legacy = TextEncoding::KR.encode(line);
     let raw = [
@@ -364,10 +352,7 @@ fn mixed_text_preserves_equal_lines_with_distinct_raw_bytes_when_edited() {
 #[test]
 fn mixed_text_keeps_literal_pua_distinct_from_escaped_bytes() {
     let path = "etc/example.txt";
-    let codec = TextCodec {
-        base: TextEncoding::JP,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::JP, TextEncoding::KR);
     let utf8 = "다음 던전의 입장 조건을 확인하십시오 \u{f7ff}";
     let escaped = b"broken \xff and \x81\n";
     let raw = [utf8.as_bytes(), b"\r", escaped].concat();

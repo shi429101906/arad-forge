@@ -73,10 +73,7 @@ fn detects_cjk_encodings_accurately() {
 
 #[test]
 fn mixed_encoding_jps2_us60_and_pua_escape_roundtrip() {
-    let codec = TextCodec {
-        base: TextEncoding::JP,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::JP, TextEncoding::KR);
     let mut raw = Vec::new();
     raw.extend_from_slice(b"1\t`Arad.rgn`\t// ");
     raw.extend_from_slice(&TextEncoding::KR.encode("아라드 대륙"));
@@ -98,10 +95,7 @@ fn mixed_encoding_jps2_us60_and_pua_escape_roundtrip() {
         edited
     );
 
-    let us_codec = TextCodec {
-        base: TextEncoding::KR,
-        comment: TextEncoding::KR,
-    };
+    let us_codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
     let mut us_raw = Vec::new();
     us_raw.extend_from_slice(b"growtype_name_0>");
     us_raw.extend_from_slice(GBK_MARKER);
@@ -122,10 +116,7 @@ fn mixed_encoding_jps2_us60_and_pua_escape_roundtrip() {
 
 #[test]
 fn changing_ascii_on_a_mixed_line_preserves_original_cjk_bytes() {
-    let codec = TextCodec {
-        base: TextEncoding::JP,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::JP, TextEncoding::KR);
     let path = "region/region.jpn.lst";
     let mut original = b"1\t`".to_vec();
     original.extend(TextEncoding::JP.encode("アラド戦記"));
@@ -158,10 +149,7 @@ fn changing_ascii_on_a_mixed_line_preserves_original_cjk_bytes() {
 
 #[test]
 fn bom_utf16_keeps_endianness_and_rejects_invalid_input() {
-    let codec = TextCodec {
-        base: TextEncoding::KR,
-        comment: TextEncoding::KR,
-    };
+    let codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
     for bom in [[0xff, 0xfe], [0xfe, 0xff]] {
         let big = bom[0] == 0xfe;
         let wire = |text: &str| {
@@ -331,6 +319,18 @@ fn soft_wrap_breaks_long_unbreakable_runs() {
 }
 
 #[test]
+fn sparse_stringtable_keeps_non_ascii_between_ascii_entries() {
+    let mut table = StringTable::new(TextEncoding::KR);
+    for value in ["a", "공격력", "b", "장비", "c"] {
+        table.add(value);
+    }
+    let bytes = table.create_string_table();
+    let samples = collect_stringtable_samples(&bytes, 2);
+    assert_eq!(samples.len(), 2);
+    assert_eq!(detect_encoding_profile(&samples).primary, TextEncoding::KR);
+}
+
+#[test]
 fn hybrid_kr_jp_cn_stringtable_auto_decodes_and_preserves_raw_bytes_losslessly() {
     let raw_entries: Vec<Vec<u8>> = vec![
         b"[name]".to_vec(),
@@ -360,6 +360,9 @@ fn hybrid_kr_jp_cn_stringtable_auto_decodes_and_preserves_raw_bytes_losslessly()
         bin.extend_from_slice(r);
     }
 
+    assert!(collect_stringtable_samples(&bin, 0).is_empty());
+    let sparse = collect_stringtable_samples(&bin, 5);
+    assert_eq!(sparse.last().copied(), Some(raw_entries[8].as_slice()));
     let samples = collect_stringtable_samples(&bin, 100);
     let prof = detect_encoding_profile(&samples);
     assert!(matches!(prof.primary, TextEncoding::KR | TextEncoding::JP));

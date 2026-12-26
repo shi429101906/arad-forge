@@ -29,7 +29,7 @@ use crate::core::archive::search::{
 use crate::core::archive::source::SearchRequest;
 use crate::core::catalog::dict::{MAX_PLAIN_TEXT_BYTES, is_named_script_ext, normalize_rel_path};
 use crate::core::text::detect::{
-    collect_text_line_samples, detect_comment_encoding, detect_encoding,
+    EncodingVotes, collect_non_comment_samples, collect_text_line_samples, detect_comment_encoding,
 };
 use crate::core::text::encoding::{EncodingChoice, TextEncoding};
 use crate::core::text::mixed::{TextCodec, decode_text_fast};
@@ -85,40 +85,6 @@ fn valid_channel_script(bytes: &[u8]) -> bool {
         }
     }
     end_server
-}
-
-fn collect_non_comment_samples<'a>(bytes: &'a [u8], out: &mut Vec<&'a [u8]>, limit: usize) {
-    if out.len() >= limit {
-        return;
-    }
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let trimmed = line.trim_ascii_start();
-        if trimmed.is_empty() || trimmed.starts_with(b"//") {
-            continue;
-        }
-        let mut in_str = false;
-        let mut end = line.len();
-        for i in 0..line.len() {
-            if line[i] == b'`' {
-                in_str = !in_str;
-            } else if !in_str && line[i] == b'/' && line.get(i + 1) == Some(&b'/') {
-                end = i;
-                break;
-            }
-        }
-        let code = &line[..end];
-        if code.is_empty() || !code.iter().any(|&b| b >= 0x80) {
-            continue;
-        }
-        if code.windows(8).any(|w| w == b"@GBK936@") {
-            continue;
-        }
-        out.push(code);
-        if out.len() >= limit {
-            break;
-        }
-    }
 }
 
 enum Layout {
@@ -562,7 +528,9 @@ impl LegacyArchive {
                         }
                     }
                 }
-                (!samples.is_empty()).then(|| detect_encoding(&samples))
+                let mut votes = EncodingVotes::default();
+                votes.add(&samples);
+                votes.profile().map(|profile| profile.primary)
             };
             let detected = detect_from(&buffers, false).or_else(|| {
                 buffers.clear();
@@ -600,6 +568,10 @@ impl LegacyArchive {
                 arc.encoding = encoding;
             }
             arc.open_timings.encoding_ms = started.elapsed().as_secs_f64() * 1000.0;
+        }
+        if !arc.encoding_auto {
+            arc.comment_encoding = arc.encoding;
+            return;
         }
         let started = Instant::now();
         let mut comment_bufs: Vec<Vec<u8>> = Vec::new();
@@ -685,10 +657,7 @@ impl LegacyArchive {
     }
 
     pub(super) const fn text_codec(&self) -> TextCodec {
-        TextCodec {
-            base: self.encoding,
-            comment: self.comment_encoding,
-        }
+        TextCodec::for_archive(self.encoding, self.comment_encoding, self.encoding_auto)
     }
 
     pub(super) fn name_from_bytes(&self, path: &str, data: &[u8]) -> Option<String> {
@@ -707,8 +676,10 @@ impl LegacyArchive {
 
     pub(super) fn set_encoding(&mut self, encoding: TextEncoding) {
         self.encoding = encoding;
+        self.comment_encoding = encoding;
         self.encoding_auto = false;
         self.strings.take();
+        self.lst_cache.take();
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
 

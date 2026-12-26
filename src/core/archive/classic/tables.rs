@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use crate::core::archive::classic::pack::{ClassicPack, PvfFile};
 use crate::core::archive::crypto::{normalize_archive_path, read_i32_le};
-use crate::core::text::detect::decode_smart_slice;
+use crate::core::text::detect::{decode_smart_slice, sample_non_ascii};
 use crate::core::text::encoding::TextEncoding;
 use crate::core::text::greed;
 use crate::core::text::search::KeywordMatcher;
@@ -435,31 +435,19 @@ pub fn collect_stringtable_samples(bytes: &[u8], limit: usize) -> Vec<&[u8]> {
         return Vec::new();
     }
     let count = count as usize;
-    if bytes.len() < 4 + (count + 1) * 4 {
+    if count + 1 > (bytes.len() - 4) / 4 {
         return Vec::new();
     }
-    let step = (count / limit.max(1)).max(1);
-    let mut out = Vec::with_capacity(count.min(limit));
-    for i in (0..count).step_by(step) {
-        let off1 = read_i32_le(bytes, i * 4 + 4);
-        let off2 = read_i32_le(bytes, i * 4 + 8);
-        if off1 < 0 || off2 <= off1 {
-            continue;
+    let payload = &bytes[4..];
+    let first_offset = (count + 1) * 4;
+    sample_non_ascii(count, limit, |i| {
+        let start = usize::try_from(read_i32_le(payload, i * 4)).ok()?;
+        let end = usize::try_from(read_i32_le(payload, (i + 1) * 4)).ok()?;
+        if start < first_offset {
+            return None;
         }
-        let start = (off1 as usize).saturating_add(4);
-        let end = (off2 as usize).saturating_add(4);
-        if end > bytes.len() {
-            break;
-        }
-        let slice = &bytes[start..end];
-        if slice.iter().any(|&b| b >= 0x80) {
-            out.push(slice);
-            if out.len() >= limit {
-                break;
-            }
-        }
-    }
-    out
+        payload.get(start..end)
+    })
 }
 
 fn pick_lossless_encoding_for_str(s: &str, base: TextEncoding) -> TextEncoding {

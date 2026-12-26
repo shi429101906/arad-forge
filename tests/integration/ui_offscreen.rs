@@ -1361,6 +1361,48 @@ fn offscreen_archive_and_entry_paths_keep_their_context_and_actions() {
 }
 
 #[test]
+fn offscreen_encoding_menu_refreshes_visible_tree_and_editor_together() {
+    use arad_forge::core::{archive::classic::ClassicPack, text::TextEncoding};
+    let path = "equipment/shoes.equ";
+    let raw = TextEncoding::KR.encode("[name]\n`샌들`\n[rarity]\n2\n");
+    let mut pack =
+        ClassicPack::from_memory_files(b"test".to_vec(), 1, 0, TextEncoding::KR, &[(path, &raw)]);
+    pack.encoding_auto = true;
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    app.load_source_sync(Source::Classic(pack));
+    app.session.expand_ancestors(path);
+    app.select_file(path);
+    let mut ctx = Context::new(app.current_cpui_theme());
+    let mut target = Offscreen::new(1280.0, 720.0, 1.0).unwrap();
+    for (choice, expected, stale) in [
+        (None, "샌들", "击甸"),
+        (Some("CN · GBK"), "击甸", "샌들"),
+        (Some("KR · CP949"), "샌들", "击甸"),
+    ] {
+        if let Some(choice) = choice {
+            let label = app.session.detected_encoding_label.clone();
+            click(&mut ctx, &mut target, &mut app, &label);
+            click(&mut ctx, &mut target, &mut app, choice);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            ctx.frame(&mut target, &mut app);
+            if control_bounds(&ctx, &format!("— {expected}")).is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tree did not show {expected}; editor: {}",
+                app.editor.text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(control_bounds(&ctx, &format!("— {stale}")).is_none());
+        assert!(app.editor.text().contains(expected));
+    }
+}
+
+#[test]
 fn offscreen_status_encoding_menu_switches_once_and_protects_drafts() {
     let mut app = AradForgeApp::with_prefs(UserPrefs::default());
     app.load_source_sync(memory_pvf(&[("notes.txt", b"original")]));
