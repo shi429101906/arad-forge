@@ -40,6 +40,14 @@ python tools/check_privacy.py --staged
 
 推送 `v*` 标签会触发 Windows Release。流程构建 Release EXE，对分发副本执行 `upx --brute --no-lzma --compress-icons=0`，再验证压缩完整性、ZIP 内的许可声明和解包后程序的启动。可在 Actions 手动运行同一流程，先下载 ZIP 验收后再打标签。
 
+发行包文件名保留完整标签，基础版本须与 `Cargo.toml` 中的 `arad-forge` 版本一致。手动运行只上传验证包，不发布 Release；文件名使用包版本和本次构建提交的前 12 位哈希。解压后的程序名始终为 `arad-forge.exe`。
+
+| 构建方式 | 下载文件名示例 |
+| --- | --- |
+| 正式版 `v0.1.8` | `arad-forge-windows-x64-v0.1.8.zip` |
+| 热修版 `v0.1.8-hotfix.1` | `arad-forge-windows-x64-v0.1.8-hotfix.1.zip` |
+| 手动验证 | `arad-forge-windows-x64-v0.1.8-0123456789ab.zip` |
+
 “关于”窗口的署名可选。本地构建前可创建已忽略的 `assets/about-author.local.txt`（UTF-8，第一行是作者名，第二行是可选的联系邮箱）。Windows Release 从仓库 Actions 变量 `ARAD_FORGE_ABOUT_AUTHOR` 读取同样的多行文本。未配置时不显示作者行。署名会随 EXE 公开，只填写获准公开的信息。
 
 1. 从审查通过的提交导出源码，在新的临时目录构建。用 `git archive` 导出时会包含全部跟踪文件，先检查快照内容。按[贡献指南](../CONTRIBUTING.md#提交前检查)核对默认和无 GUI 配置。
