@@ -78,7 +78,7 @@ pub struct ArchiveEncodingProfile {
     pub secondary: Option<TextEncoding>,
 }
 
-const MAX_SAMPLES: usize = 6_000;
+pub(crate) const MAX_SAMPLES: usize = 6_000;
 
 pub(crate) fn is_common_hangul(ch: char) -> bool {
     CharLookup::get().has(ch, COMMON_KR)
@@ -87,7 +87,7 @@ pub(crate) fn is_common_hangul(ch: char) -> bool {
 /// Scores a raw byte slice as if it were encoded in `enc`.
 /// Returns `(score, error_count, non_ascii_units)`.
 pub fn score_slice_for_encoding(raw: &[u8], enc: TextEncoding) -> (f64, usize, usize) {
-    score_slice(raw, enc, None)
+    score_slice(raw, enc, None, false)
 }
 
 /// Reuses a strict decode of this slice when the caller already has it.
@@ -96,16 +96,21 @@ pub(crate) fn score_decoded_slice(
     enc: TextEncoding,
     decoded: &str,
 ) -> (f64, usize, usize) {
-    score_slice(raw, enc, Some(decoded))
+    score_slice(raw, enc, Some(decoded), false)
 }
 
-fn score_slice(raw: &[u8], enc: TextEncoding, decoded: Option<&str>) -> (f64, usize, usize) {
+pub(super) fn score_slice(
+    raw: &[u8],
+    enc: TextEncoding,
+    decoded: Option<&str>,
+    korean_context: bool,
+) -> (f64, usize, usize) {
     let lut = CharLookup::get();
     match enc {
-        TextEncoding::KR => score_kr(raw, lut, decoded),
+        TextEncoding::KR => score_kr(raw, lut, decoded, korean_context),
         TextEncoding::JP => score_jp(raw, lut, decoded),
         TextEncoding::CN => score_cn(raw, lut, decoded),
-        TextEncoding::TW => score_tw(raw, lut, decoded),
+        TextEncoding::TW => score_tw(raw, lut, decoded, korean_context),
         TextEncoding::UTF8 => score_utf8(raw, lut),
         TextEncoding::Unicode => (0.0, 0, 0),
     }
@@ -150,7 +155,27 @@ pub(crate) fn is_kr_symbol_pair(lead: u8, trail: u8) -> bool {
         || lead == 0xA4 && (0xA1..=0xD3).contains(&trail)
 }
 
-fn score_kr(raw: &[u8], lut: &CharLookup, decoded: Option<&str>) -> (f64, usize, usize) {
+// Manual CP949 includes extended Hangul and Hanja annotations. A stray
+// ideograph embedded in a Hangul word is often an unmarked GBK translation.
+pub(super) fn plausible_korean(text: &str) -> bool {
+    let mut annotation = false;
+    for ch in text.chars() {
+        match ch {
+            '(' | '（' => annotation = true,
+            ')' | '）' => annotation = false,
+            '一'..='鿿' | '\u{F900}'..='\u{FAFF}' if !annotation => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn score_kr(
+    raw: &[u8],
+    lut: &CharLookup,
+    decoded: Option<&str>,
+    preferred: bool,
+) -> (f64, usize, usize) {
     let mut ksx_hangul = 0usize;
     let mut ksx_sym = 0usize;
     let mut ksx_alien = 0usize;
@@ -213,20 +238,46 @@ fn score_kr(raw: &[u8], lut: &CharLookup, decoded: Option<&str>) -> (f64, usize,
     });
     let common_ksx = common_kr.min(ksx_hangul);
     let rare_ksx = ksx_hangul.saturating_sub(common_ksx);
-    let mixed_gibberish_pen = if ksx_hangul > 0 && ksx_hanja > 0 && common_ksx * 2 <= ksx_hangul {
-        (ksx_hanja.min(rare_ksx) as f64) * 2.5
-    } else {
-        0.0
-    };
+    // Korean names often include a parenthesized Hanja gloss. Do not
+    // penalize those characters as stray ideographs in a translated word.
+    let gloss = preferred
+        && ksx_hangul >= 2
+        && ksx_hanja > 0
+        && ksx_hangul + ksx_hanja == units
+        && raw.contains(&b'(')
+        && raw.contains(&b')')
+        && decoded.map_or_else(
+            || plausible_korean(&TextEncoding::KR.decode(raw)),
+            plausible_korean,
+        );
+    let mixed_gibberish_pen =
+        if !gloss && ksx_hangul > 0 && ksx_hanja > 0 && common_ksx * 2 <= ksx_hangul {
+            (ksx_hanja.min(rare_ksx) as f64) * 2.5
+        } else {
+            0.0
+        };
     // These rows overlap common Big5 Hanzi. Reward them only with independent
     // common-Hangul evidence, preserving the TW prior on ambiguous symbol-only slices.
     let contextual_symbol_score = if common_ksx >= 2 { 1.2 } else { -3.2 };
-    let score = (ksx_context_symbols as f64) * contextual_symbol_score
+    // Only apply the prior to a Korean archive/table, never to language
+    // voting or competing KR readings in Chinese/Japanese tables. GBK can
+    // assign a high score to a single Hanzi in an otherwise rare name.
+    let syllable_run = if preferred && ksx_hangul == units {
+        match units {
+            1 => 1.0,
+            _ if rare_ksx >= 2 => 3.0 * rare_ksx.min(4) as f64,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let score = syllable_run
+        + (ksx_context_symbols as f64) * contextual_symbol_score
         + (ksx_hangul as f64) * 0.9
         + (common_ksx as f64) * 4.4
         + (ksx_sym as f64) * 1.2
         - (ksx_alien as f64) * 3.2
-        - (ksx_hanja as f64) * 1.8
+        + (ksx_hanja as f64) * if gloss { 3.9 } else { -1.8 }
         - mixed_gibberish_pen
         - (uhc_ext as f64) * 4.5
         - (errs as f64) * 14.0;
@@ -373,7 +424,12 @@ fn score_cn(raw: &[u8], lut: &CharLookup, decoded: Option<&str>) -> (f64, usize,
     (score, errs, units)
 }
 
-fn score_tw(raw: &[u8], lut: &CharLookup, decoded: Option<&str>) -> (f64, usize, usize) {
+fn score_tw(
+    raw: &[u8],
+    lut: &CharLookup,
+    decoded: Option<&str>,
+    mut korean_context: bool,
+) -> (f64, usize, usize) {
     let mut big5_l1 = 0usize;
     let mut big5_punct = 0usize;
     let mut big5_l2 = 0usize;
@@ -399,6 +455,7 @@ fn score_tw(raw: &[u8], lut: &CharLookup, decoded: Option<&str>) -> (f64, usize,
             i += 1;
             continue;
         }
+        korean_context &= (0xB0..=0xC8).contains(&b) && b2 >= 0xA1;
         if (0xA4..=0xC6).contains(&b) {
             big5_l1 += 1;
         } else if (0xA1..=0xA3).contains(&b) {
@@ -424,8 +481,15 @@ fn score_tw(raw: &[u8], lut: &CharLookup, decoded: Option<&str>) -> (f64, usize,
             }
         }
     });
-    let common_l1 = common_tw.min(big5_l1);
     let trad_l1 = trad.min(big5_l1);
+    // A Big5 reading of pure KS syllables can pick up both frequency and
+    // traditional-form bonuses for the same bytes. In a Korean context,
+    // count each overlapping character only once, as a traditional form.
+    let common_l1 = if korean_context {
+        common_tw.min(big5_l1 - trad_l1)
+    } else {
+        common_tw.min(big5_l1)
+    };
     let score = (big5_l1 as f64) * 0.4
         + (common_l1 as f64) * 4.4
         + (trad_l1 as f64) * 2.8
@@ -522,7 +586,8 @@ fn detect_slice_encoding_with_bias(
         None
     };
 
-    let (pref_score, pref_err, units) = score_slice_for_encoding(raw, preferred);
+    let korean_context = preferred == TextEncoding::KR;
+    let (pref_score, pref_err, units) = score_slice(raw, preferred, None, korean_context);
     // Short-circuit: if `preferred` decoded cleanly with high per-char confidence (> 4.6/char),
     // skip checking the other candidates unless UTF-8 is also valid.
     if pref_err == 0 && units > 0 && utf8_score.is_none() && (pref_score / units as f64) >= 4.6 {
@@ -542,7 +607,7 @@ fn detect_slice_encoding_with_bias(
         if enc == preferred {
             continue;
         }
-        let (sc, err, _) = score_slice_for_encoding(raw, enc);
+        let (sc, err, _) = score_slice(raw, enc, None, korean_context);
         if (err == 0 || (pref_err > 0 && err < pref_err)) && sc > best_score {
             best_score = sc;
             best_enc = enc;
@@ -583,51 +648,67 @@ pub fn decode_smart_slice(raw: &[u8], base: TextEncoding, auto_mixed: bool) -> S
     decode_smart_slice_with_bias(raw, base, auto_mixed, 2.2)
 }
 
-/// Analyzes an archive's non-ASCII byte samples via per-sample voting across `KR / JP / CN / TW`.
-/// Unlike global min-error filtering (which falsely picks permissive GBK on KR+JP hybrids),
-/// per-sample voting accurately identifies BOTH the dominant encoding AND any significant
-/// secondary encoding present in mixed-region archives.
-pub fn detect_encoding_profile(samples: &[&[u8]]) -> ArchiveEncodingProfile {
-    let mut non_ascii: Vec<&[u8]> = Vec::with_capacity(samples.len().min(MAX_SAMPLES));
-    if samples.len() <= MAX_SAMPLES {
-        for &s in samples {
-            if s.iter().any(|&b| b >= 0x80) {
-                non_ascii.push(s);
-            }
-        }
-    } else {
-        // Strided sampling across the whole table so mixed regions at the end aren't missed!
-        let step = (samples.len() / MAX_SAMPLES).max(1);
-        for &s in samples.iter().step_by(step) {
-            if s.iter().any(|&b| b >= 0x80) {
-                non_ascii.push(s);
-                if non_ascii.len() >= MAX_SAMPLES {
-                    break;
-                }
+/// Take at most one non-ASCII entry from each region. A single fixed stride
+/// can land exclusively on ASCII keys in alternating key/value tables.
+pub(crate) fn sample_non_ascii<'a>(
+    len: usize,
+    limit: usize,
+    entry: impl Fn(usize) -> Option<&'a [u8]>,
+) -> Vec<&'a [u8]> {
+    let bins = len.min(limit);
+    if bins == 0 {
+        return Vec::new();
+    }
+    let mut samples = Vec::with_capacity(bins);
+    let (width, extra) = (len / bins, len % bins);
+    let mut end = 0;
+    for bin in 0..bins {
+        let start = end;
+        end += width + usize::from(bin < extra);
+        // Probe from the far end of the final bin to include the tail. Bound
+        // work on very large ASCII-only or malformed tables.
+        for offset in 0..(end - start).min(16) {
+            let index = if bin > 0 && bin + 1 == bins {
+                end - 1 - offset
+            } else {
+                start + offset
+            };
+            if let Some(raw) = entry(index)
+                && !raw.is_ascii()
+            {
+                samples.push(raw);
+                break;
             }
         }
     }
+    samples
+}
 
-    if non_ascii.is_empty() {
-        return ArchiveEncodingProfile {
-            primary: TextEncoding::CN,
-            secondary: None,
-        };
-    }
+const CANDIDATES: [TextEncoding; 4] = [
+    TextEncoding::KR,
+    TextEncoding::JP,
+    TextEncoding::CN,
+    TextEncoding::TW,
+];
 
-    let cands = [
-        TextEncoding::KR,
-        TextEncoding::JP,
-        TextEncoding::CN,
-        TextEncoding::TW,
-    ];
+/// Retain the strength of evidence across tables, not the decoded buffers.
+/// In particular, no valid votes must not look like a successful CN detection.
+#[derive(Default)]
+pub(crate) struct EncodingVotes {
+    scores: [f64; 4],
+    accepted: usize,
+}
 
-    let vote_one = |mut acc: [f64; 4], sample: &[u8]| {
-        let mut best_i = 0usize;
+impl EncodingVotes {
+    fn vote(mut self, sample: &[u8]) -> Self {
+        if sample.is_ascii() {
+            return self;
+        }
+        let mut best_i = 0;
         let mut best_s = f64::NEG_INFINITY;
         let mut second_s = f64::NEG_INFINITY;
         let mut best_err = usize::MAX;
-        for (i, &enc) in cands.iter().enumerate() {
+        for (i, &enc) in CANDIDATES.iter().enumerate() {
             let (sc, err, _) = score_slice_for_encoding(sample, enc);
             if sc > best_s {
                 second_s = best_s;
@@ -639,46 +720,70 @@ pub fn detect_encoding_profile(samples: &[&[u8]]) -> ArchiveEncodingProfile {
             }
         }
         if best_err == 0 && best_s > 0.0 {
-            let margin = (best_s - second_s).clamp(0.5, 20.0);
-            acc[best_i] += margin;
+            self.scores[best_i] += (best_s - second_s).clamp(0.5, 20.0);
+            self.accepted += 1;
         }
-        acc
-    };
-
-    let votes: [f64; 4] = if non_ascii.len() >= 512 {
-        non_ascii
-            .par_iter()
-            .fold(|| [0.0f64; 4], |acc, &sample| vote_one(acc, sample))
-            .reduce(
-                || [0.0f64; 4],
-                |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
-            )
-    } else {
-        non_ascii
-            .iter()
-            .fold([0.0f64; 4], |acc, &sample| vote_one(acc, sample))
-    };
-
-    let total: f64 = votes.iter().sum();
-    if total <= 0.0 {
-        return ArchiveEncodingProfile {
-            primary: TextEncoding::CN,
-            secondary: None,
-        };
+        self
     }
 
-    let mut ranked: Vec<(usize, f64)> = votes.iter().copied().enumerate().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    fn merge(mut self, other: Self) -> Self {
+        for (a, b) in self.scores.iter_mut().zip(other.scores) {
+            *a += b;
+        }
+        self.accepted += other.accepted;
+        self
+    }
 
-    let primary = cands[ranked[0].0];
-    // Flag secondary encoding when a second language accounts for >= 12% of total confident votes.
-    let secondary = if ranked[1].1 / total >= 0.12 {
-        Some(cands[ranked[1].0])
-    } else {
-        None
-    };
+    pub(crate) fn add(&mut self, samples: &[&[u8]]) {
+        let spread;
+        let samples = if samples.len() > MAX_SAMPLES {
+            spread = sample_non_ascii(samples.len(), MAX_SAMPLES, |i| Some(samples[i]));
+            &spread[..]
+        } else {
+            samples
+        };
+        let votes = if samples.len() >= 512 {
+            samples
+                .par_iter()
+                .copied()
+                .fold(Self::default, Self::vote)
+                .reduce(Self::default, Self::merge)
+        } else {
+            samples.iter().copied().fold(Self::default(), Self::vote)
+        };
+        *self = std::mem::take(self).merge(votes);
+    }
 
-    ArchiveEncodingProfile { primary, secondary }
+    pub(crate) fn accepted(&self) -> usize {
+        self.accepted
+    }
+
+    pub(crate) fn profile(&self) -> Option<ArchiveEncodingProfile> {
+        if self.accepted == 0 {
+            return None;
+        }
+        let total: f64 = self.scores.iter().sum();
+        let mut ranked = [0, 1, 2, 3];
+        ranked.sort_by(|&a, &b| self.scores[b].total_cmp(&self.scores[a]));
+        // Report a secondary language only above 12% of the confident votes.
+        Some(ArchiveEncodingProfile {
+            primary: CANDIDATES[ranked[0]],
+            secondary: (self.scores[ranked[1]] >= 0.12 * total).then_some(CANDIDATES[ranked[1]]),
+        })
+    }
+}
+
+pub(crate) const MIN_TABLE_SAMPLES: usize = 8;
+
+/// Detects the dominant and optional secondary CJK encoding. Callers without
+/// another source of evidence use CN as a last resort.
+pub fn detect_encoding_profile(samples: &[&[u8]]) -> ArchiveEncodingProfile {
+    let mut votes = EncodingVotes::default();
+    votes.add(samples);
+    votes.profile().unwrap_or(ArchiveEncodingProfile {
+        primary: TextEncoding::CN,
+        secondary: None,
+    })
 }
 
 /// Detects the dominant CJK text encoding (`KR`, `JP`, `CN`, `TW`) from raw byte slices.
@@ -687,48 +792,80 @@ pub fn detect_encoding(samples: &[&[u8]]) -> TextEncoding {
 }
 
 /// Detects the dominant CJK encoding used in `//` comments across plain-text script buffers.
-/// Collects up to 2,000 non-ASCII comment tails; returns `fallback` if none are found.
+/// Ignore quoted slashes, explicit markers and undecodable comment tails.
 pub fn detect_comment_encoding(buffers: &[&[u8]], fallback: TextEncoding) -> TextEncoding {
-    let mut samples: Vec<&[u8]> = Vec::new();
-    for &buf in buffers {
-        for line in buf.split(|&b| b == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if let Some(pos) = line.windows(2).position(|w| w == b"//") {
-                let tail = &line[pos + 2..];
-                if tail.iter().any(|&b| b >= 0x80) {
-                    samples.push(tail);
-                    if samples.len() >= 2000 {
-                        return detect_encoding(&samples);
-                    }
-                }
-            }
+    let samples: Vec<_> = buffers
+        .iter()
+        .flat_map(|buf| script_comments(buf))
+        .take(2_000)
+        .collect();
+    let mut votes = EncodingVotes::default();
+    votes.add(&samples);
+    votes.profile().map_or(fallback, |profile| profile.primary)
+}
+
+/// Backticks may be DBCS trail bytes. Only a delimiter outside a literal
+/// separates code from comments, both for archive votes and per-file hints.
+pub(super) fn split_script_comment(line: &[u8]) -> (&[u8], Option<&[u8]>) {
+    if !line.contains(&b'/') {
+        return (line, None);
+    }
+    let mut quoted = false;
+    let mut i = 0;
+    while i < line.len() {
+        if starts_dbcs_pair(&line[i..]) {
+            i += 2;
+            continue;
         }
+        if line[i] == b'`' {
+            quoted = !quoted;
+        } else if !quoted && line[i..].starts_with(b"//") {
+            return (&line[..i], Some(&line[i + 2..]));
+        }
+        i += 1;
     }
-    if samples.is_empty() {
-        fallback
-    } else {
-        detect_encoding(&samples)
-    }
+    (line, None)
+}
+
+pub(super) fn script_comments(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|&b| matches!(b, b'\r' | b'\n'))
+        .filter_map(|line| {
+            if line.is_ascii() {
+                return None;
+            }
+            let comment = split_script_comment(line).1?.trim_ascii();
+            (!comment.is_ascii() && !comment.starts_with(super::mixed::GBK_MARKER))
+                .then_some(comment)
+        })
+}
+
+pub(crate) fn collect_non_comment_samples<'a>(
+    bytes: &'a [u8],
+    out: &mut Vec<&'a [u8]>,
+    limit: usize,
+) {
+    collect_lines(bytes, out, limit, true);
 }
 
 /// Extracts non-ASCII line slices from a plain-text file, skipping lines with `@GBK936@`.
 pub fn collect_text_line_samples<'a>(bytes: &'a [u8], out: &mut Vec<&'a [u8]>, limit: usize) {
-    if out.len() >= limit {
-        return;
-    }
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() || !line.iter().any(|&b| b >= 0x80) {
-            continue;
-        }
-        if line.windows(8).any(|w| w == b"@GBK936@") {
-            continue;
-        }
-        out.push(line);
-        if out.len() >= limit {
-            break;
-        }
-    }
+    collect_lines(bytes, out, limit, false);
+}
+
+fn collect_lines<'a>(bytes: &'a [u8], out: &mut Vec<&'a [u8]>, limit: usize, skip_comments: bool) {
+    let lines = bytes
+        .split(|&b| matches!(b, b'\r' | b'\n'))
+        .filter_map(|line| {
+            let text = if skip_comments {
+                split_script_comment(line).0
+            } else {
+                line
+            };
+            (!text.is_ascii() && memchr::memmem::find(text, super::mixed::GBK_MARKER).is_none())
+                .then_some(text)
+        });
+    out.extend(lines.take(limit.saturating_sub(out.len())));
 }
 
 #[cfg(test)]
@@ -761,6 +898,53 @@ mod tests {
             for (chars, mask) in &common {
                 assert_eq!(lut.has(ch, *mask), chars.contains(&ch));
             }
+        }
+    }
+
+    #[test]
+    fn sampling_does_not_alias_alternating_ascii_and_hangul() {
+        let kr = TextEncoding::KR.encode("공격력 증가");
+        let mut samples = [b"ascii".as_slice(), kr.as_slice()].repeat(MAX_SAMPLES);
+        samples.pop();
+        assert_eq!(detect_encoding_profile(&samples).primary, TextEncoding::KR);
+    }
+
+    #[test]
+    fn comment_votes_ignore_quoted_slashes_markers_and_invalid_bytes() {
+        let code = TextEncoding::KR.encode("`npc//공격력 증가`\r");
+        let marked = TextEncoding::CN.encode("// @GBK936@装备强化\r");
+        let buffers = [&code[..], &marked, b"//\xff\r"];
+        assert_eq!(
+            detect_comment_encoding(&buffers, TextEncoding::JP),
+            TextEncoding::JP
+        );
+        let comments = TextEncoding::KR.encode("`npc//id` // 공격력 증가\r// 장비 강화");
+        assert_eq!(script_comments(&comments).count(), 2);
+        assert_eq!(
+            detect_comment_encoding(&[&comments], TextEncoding::JP),
+            TextEncoding::KR
+        );
+    }
+
+    #[test]
+    fn samples_skip_comments_but_not_slashes_after_a_dbcs_trail_byte() {
+        let mut samples = Vec::new();
+        collect_non_comment_samples(b"`\x81`//literal` // comment\r//ignored", &mut samples, 5);
+        assert_eq!(samples, [b"`\x81`//literal` ".as_slice()]);
+    }
+
+    #[test]
+    fn auto_keeps_rare_hangul_names_in_korean_tables() {
+        for text in [
+            "샌들",
+            "청색 샌들",
+            "잿빛 샌들",
+            "(구)ABC",
+            "맷돌",
+            "한자 (漢字)",
+        ] {
+            let raw = TextEncoding::KR.encode(text);
+            assert_eq!(decode_smart_slice(&raw, TextEncoding::KR, true), text);
         }
     }
 

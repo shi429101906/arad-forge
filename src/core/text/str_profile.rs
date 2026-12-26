@@ -2,7 +2,9 @@
 //! Shared .str value sampling and filename fallback for editor and string-link decoding.
 use std::borrow::Cow;
 
-use super::detect::{detect_encoding_profile, score_slice_for_encoding};
+use super::detect::{
+    EncodingVotes, MIN_TABLE_SAMPLES, score_slice_for_encoding, split_script_comment,
+};
 use super::encoding::TextEncoding;
 use super::mixed::GBK_MARKER;
 
@@ -15,6 +17,15 @@ pub(crate) struct StrFileProfile {
 }
 
 impl StrFileProfile {
+    pub(super) fn fixed(encoding: TextEncoding) -> Self {
+        Self {
+            encoding,
+            bias: 2.2,
+            localized_gbk: false,
+            prefer_gbk_values: false,
+        }
+    }
+
     pub fn decode_preferred_value<'a>(self, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
         if !self.prefer_gbk_values {
             return None;
@@ -56,7 +67,8 @@ pub(crate) fn detect_str_file_profile(
     let samples = raw
         .split(|&b| matches!(b, b'\r' | b'\n'))
         .filter_map(|line| {
-            if line.is_empty() || line.trim_ascii_start().starts_with(b"//") {
+            let line = split_script_comment(line).0;
+            if line.is_empty() {
                 return None;
             }
             let val = if let Some(gt) = line.iter().position(|&b| b == b'>')
@@ -79,7 +91,11 @@ pub(crate) fn detect_str_file_profile(
         selected.extend(samples.step_by(step));
     }
     let samples = selected;
-    let prof = (samples.len() >= 3).then(|| detect_encoding_profile(&samples));
+    let mut votes = EncodingVotes::default();
+    if samples.len() >= 3 {
+        votes.add(&samples);
+    }
+    let prof = votes.profile();
 
     let by_name = if lower.contains(".jpn.")
         || lower.ends_with("_jpn.str")
@@ -99,8 +115,8 @@ pub(crate) fn detect_str_file_profile(
         fallback
     };
     let (encoding, bias) = match prof {
-        Some(prof) if samples.len() >= 8 => {
-            let bias = if samples.len() >= 32 && prof.secondary.is_none() {
+        Some(prof) if votes.accepted() >= MIN_TABLE_SAMPLES => {
+            let bias = if votes.accepted() >= 32 && prof.secondary.is_none() {
                 5.5
             } else {
                 2.5

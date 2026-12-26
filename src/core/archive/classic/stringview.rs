@@ -56,7 +56,7 @@ const DEFAULT_STR_GROUPS: &[(i32, &[&str])] = &[
 ];
 
 const KNOWN_STR_SUFFIXES: &[&str] = &[
-    ".chn.str", ".twn.str", ".jpn.str", ".usa.str", ".uv.str", ".kor.str", ".str",
+    ".chn.str", ".twn.str", ".jpn.str", ".jap.str", ".usa.str", ".uv.str", ".kor.str", ".str",
 ];
 
 /// Memory budget for lazy per-group `.str` table LRU cache (bytes) during interactive use.
@@ -171,7 +171,7 @@ pub(crate) struct StrScanJob<'a> {
 /// so helpers must be independent of Rayon, including inside the group reader.
 pub(crate) fn scan_str_groups(
     groups: FxHashMap<usize, Vec<StrScanJob<'_>>>,
-    encoding: TextEncoding,
+    codec: TextCodec,
     cancel: SearchCancel<'_>,
     read: impl Fn(usize) -> Option<Vec<u8>> + Sync,
 ) {
@@ -211,7 +211,7 @@ pub(crate) fn scan_str_groups(
                     }
                     if let Some(raw) = data.get(job.offset..job.offset.saturating_add(job.size)) {
                         scan_str_raw_key_hashes(
-                            job.path, raw, job.utf16, encoding, job.hashes, cancel,
+                            job.path, raw, job.utf16, codec, job.hashes, cancel,
                         );
                     }
                 }
@@ -305,7 +305,7 @@ pub(crate) fn scan_str_raw_key_hashes(
     path: &str,
     raw: &[u8],
     is_utf16_type3: bool,
-    base_enc: TextEncoding,
+    codec: TextCodec,
     out: &mut Vec<u64>,
     cancel: SearchCancel<'_>,
 ) {
@@ -344,10 +344,6 @@ pub(crate) fn scan_str_raw_key_hashes(
                 out.push(FxBuildHasher.hash_one(raw_key));
             }
         } else {
-            let codec = TextCodec {
-                base: base_enc,
-                comment: base_enc,
-            };
             let decoded = decode_text_fast(path, line, codec);
             if !decoded.trim_start().starts_with("//")
                 && let Some((key, _)) = decoded.split_once('>')
@@ -387,7 +383,9 @@ fn pick_str_suffix_order(
     let has_uv = str_paths.iter().any(|p| p.ends_with(".uv.str"));
     let has_chn = str_paths.iter().any(|p| p.ends_with(".chn.str"));
     let has_twn = str_paths.iter().any(|p| p.ends_with(".twn.str"));
-    let has_jpn = str_paths.iter().any(|p| p.ends_with(".jpn.str"));
+    let has_jpn = str_paths
+        .iter()
+        .any(|p| p.ends_with(".jpn.str") || p.ends_with(".jap.str"));
     let has_kor = str_paths.iter().any(|p| p.ends_with(".kor.str"));
 
     let default_order: &[&'static str] = match base {
@@ -409,6 +407,10 @@ fn pick_str_suffix_order(
                 &[
                     ".uv.str", ".usa.str", ".kor.str", ".str", ".jpn.str", ".chn.str", ".twn.str",
                 ]
+            } else if base == TextEncoding::KR && has_kor {
+                &[
+                    ".kor.str", ".str", ".jpn.str", ".usa.str", ".uv.str", ".chn.str", ".twn.str",
+                ]
             } else if has_chn {
                 &[
                     ".chn.str", ".kor.str", ".str", ".jpn.str", ".twn.str", ".usa.str", ".uv.str",
@@ -429,15 +431,14 @@ fn pick_str_suffix_order(
         }
     };
 
-    let dominant_primary_suffix = dominant_suffix_from_counts(suffix_counts, default_order);
-    let mut order = Vec::with_capacity(default_order.len() + 1);
-    if let Some(dom) = dominant_primary_suffix {
-        order.push(dom);
+    let mut order = default_order.to_vec();
+    if let Some(jp) = order.iter().position(|&s| s == ".jpn.str") {
+        order.insert(jp + 1, ".jap.str");
     }
-    for &suf in default_order {
-        if !order.contains(&suf) {
-            order.push(suf);
-        }
+    if let Some(dom) = dominant_suffix_from_counts(suffix_counts, &order)
+        && let Some(i) = order.iter().position(|&s| s == dom)
+    {
+        order[..=i].rotate_right(1);
     }
     order
 }
@@ -1846,10 +1847,7 @@ mod tests {
 
     #[test]
     fn chunked_links_join_continuation_only_chunks_and_strip_only_the_initial_bom() {
-        let codec = TextCodec {
-            base: TextEncoding::JP,
-            comment: TextEncoding::KR,
-        };
+        let codec = TextCodec::mixed(TextEncoding::JP, TextEncoding::KR);
         let long = "x".repeat(70_000);
         let text = format!(
             "\u{feff}\u{feff}first>initial\r\ndup>old\rfirst>last\n//{long}\r\n\
@@ -1875,10 +1873,7 @@ mod tests {
 
     #[test]
     fn chunked_links_keep_continuations_and_last_duplicate_in_source_order() {
-        let codec = TextCodec {
-            base: TextEncoding::KR,
-            comment: TextEncoding::KR,
-        };
+        let codec = TextCodec::mixed(TextEncoding::KR, TextEncoding::KR);
         let mut bytes = b"key>original\r\n".to_vec();
         bytes.extend_from_slice(&TextEncoding::KR.encode("other>문자열\r\n").repeat(30_000));
         bytes.extend_from_slice(b"key>last\r\n// ignored\r\n continued\nmore");
@@ -2010,15 +2005,20 @@ mod tests {
         }
         let calls = AtomicUsize::new(0);
         let stopped = AtomicBool::new(true);
-        scan_str_groups(groups, TextEncoding::CN, SearchCancel::default(), |group| {
-            assert!(serial_read_active());
-            calls.fetch_add(1, Ordering::Relaxed);
-            match group {
-                0 => Some(b"a>x\nb>y\n".to_vec()),
-                1 => None,
-                _ => Some(b"short".to_vec()),
-            }
-        });
+        scan_str_groups(
+            groups,
+            TextCodec::fixed(TextEncoding::CN),
+            SearchCancel::default(),
+            |group| {
+                assert!(serial_read_active());
+                calls.fetch_add(1, Ordering::Relaxed);
+                match group {
+                    0 => Some(b"a>x\nb>y\n".to_vec()),
+                    1 => None,
+                    _ => Some(b"short".to_vec()),
+                }
+            },
+        );
         assert!(!serial_read_active());
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(results[0], [FxBuildHasher.hash_one(b"a".as_slice())]);
@@ -2028,7 +2028,7 @@ mod tests {
         groups.insert(0, Vec::new());
         scan_str_groups(
             groups,
-            TextEncoding::CN,
+            TextCodec::fixed(TextEncoding::CN),
             SearchCancel(Some(&stopped)),
             |_| panic!("cancelled group read"),
         );
@@ -2289,7 +2289,7 @@ mod tests {
             "equipment/equipment.chn.str",
             utf8_raw,
             false,
-            TextEncoding::CN,
+            TextCodec::fixed(TextEncoding::CN),
             &mut utf8_raw_hashes,
             Default::default(),
         );
@@ -2312,7 +2312,7 @@ mod tests {
             "equipment/equipment.chn.str",
             &gbk_raw,
             false,
-            TextEncoding::CN,
+            TextCodec::fixed(TextEncoding::CN),
             &mut gbk_hashes,
             Default::default(),
         );
@@ -2320,10 +2320,7 @@ mod tests {
         let decoded_gbk = decode_text_fast(
             "equipment/equipment.chn.str",
             &gbk_raw,
-            TextCodec {
-                base: TextEncoding::CN,
-                comment: TextEncoding::CN,
-            },
+            TextCodec::mixed(TextEncoding::CN, TextEncoding::CN),
         );
         let mut gbk_expected: Vec<u64> = CompactStrTable::from_text(&decoded_gbk)
             .iter()
@@ -2343,7 +2340,7 @@ mod tests {
             "equipment/equipment.kor.str",
             &utf16_raw,
             true,
-            TextEncoding::KR,
+            TextCodec::fixed(TextEncoding::KR),
             &mut utf16_hashes,
             Default::default(),
         );
@@ -2373,7 +2370,7 @@ mod tests {
             "a.str",
             &be,
             false,
-            TextEncoding::CN,
+            TextCodec::fixed(TextEncoding::CN),
             &mut found,
             SearchCancel(Some(&cancelled)),
         );
@@ -2382,7 +2379,7 @@ mod tests {
             "a.str",
             &be,
             false,
-            TextEncoding::CN,
+            TextCodec::fixed(TextEncoding::CN),
             &mut found,
             Default::default(),
         );
@@ -2442,10 +2439,7 @@ mod tests {
                 b"k_eff>EFF\r\n".as_slice(),
             ),
         ]);
-        let codec = TextCodec {
-            base: TextEncoding::CN,
-            comment: TextEncoding::CN,
-        };
+        let codec = TextCodec::mixed(TextEncoding::CN, TextEncoding::CN);
         sv.load(
             lst_text.as_bytes(),
             lst_text.len(),

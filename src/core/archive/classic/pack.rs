@@ -28,7 +28,8 @@ use crate::core::archive::script_name::{
 };
 use crate::core::catalog::{is_classic_script_magic, normalize_rel_path};
 use crate::core::text::detect::{
-    ArchiveEncodingProfile, collect_text_line_samples, detect_comment_encoding,
+    ArchiveEncodingProfile, EncodingVotes, MAX_SAMPLES, MIN_TABLE_SAMPLES,
+    collect_non_comment_samples, collect_text_line_samples, detect_comment_encoding,
     detect_encoding_profile,
 };
 use crate::core::text::encoding::{
@@ -553,7 +554,7 @@ impl ClassicPack {
             pack.open_timings.strings_ms = strings;
             pack.open_timings.links_ms = links;
             pack.open_timings.lists_ms = lists;
-            if pack.strtable.is_empty() {
+            if pack.encoding_auto && pack.strtable.is_empty() {
                 let started = Instant::now();
                 pack.comment_encoding = pack.detect_archive_comment_encoding();
                 pack.open_timings.comments_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -675,130 +676,138 @@ impl ClassicPack {
 
     fn detect_auto_encoding_profile(&self) -> ArchiveEncodingProfile {
         if let Some(st_raw) = self.file_data_by_path("stringtable.bin") {
-            let samples = collect_stringtable_samples(&st_raw, 6_000);
-            if !samples.is_empty() {
-                return detect_encoding_profile(&samples);
+            let mut votes = EncodingVotes::default();
+            votes.add(&collect_stringtable_samples(&st_raw, MAX_SAMPLES));
+            if let Some(profile) = votes.profile() {
+                return profile;
             }
         }
-        // Plain-text Classic PVF:
-        // Prefer localized `.str` files matching the archive's region if present:
-        // - `*.chn.str` / `*.twn.str` -> sample those directly (CN/TW localized builds)
-        // - `*.usa.str` -> US builds (comments & base text are CP949 Korean; `@GBK936@` handled per-line)
-        // - core Japanese tables (`equipment`/`skill`/`quest`/`stackable` `.jpn.str`, or `.jap.str`)
-        //   -> JP builds (leftover `creature.jpn.str` / `dungeon.jpn.str` / `npc.jpn.str` alone
-        //   also appear in KR and TW archives, so they must not force JP detection)
-        // - `*.kor.str` -> KR builds and early TW builds whose translated strings live in `.kor.str`
-        let mut has_chn = false;
-        let mut has_twn = false;
+        // Prefer core translations over stray event/NPC tables. The suffix
+        // selects evidence, not a decoder: early Big5 releases also use .kor.str.
+        // US builds keep a Korean base with explicitly marked GBK translations.
+        let mut tables = Vec::new();
         let mut has_usa = false;
-        let mut has_core_jpn = false;
-        let mut has_kor = false;
-        for f in &self.files {
-            if f.name.ends_with(".str") || f.name.ends_with(".STR") {
-                let lower = f.name.to_ascii_lowercase();
-                if lower.ends_with(".chn.str") {
-                    has_chn = true;
-                } else if lower.ends_with(".twn.str") {
-                    has_twn = true;
-                } else if lower.ends_with(".usa.str") {
-                    has_usa = true;
-                } else if lower.ends_with(".jap.str")
-                    || (lower.ends_with(".jpn.str")
-                        && matches!(
-                            lower.rsplit('/').next().unwrap_or(lower.as_str()),
-                            "equipment.jpn.str"
-                                | "skill.jpn.str"
-                                | "quest.jpn.str"
-                                | "stackable.jpn.str"
-                        ))
-                {
-                    has_core_jpn = true;
-                } else if lower.ends_with(".kor.str") {
-                    has_kor = true;
-                }
+        for (i, file) in self.files.iter().enumerate() {
+            if file.data_len == 0
+                || !file
+                    .name
+                    .as_bytes()
+                    .last_chunk::<4>()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(b".str"))
+            {
+                continue;
             }
+            let name = file.short_name().to_ascii_lowercase();
+            let core = matches!(
+                name.split('.').next(),
+                Some("equipment" | "skill" | "quest" | "stackable")
+            );
+            let family = if name.ends_with(".chn.str") {
+                TextEncoding::CN
+            } else if name.ends_with(".twn.str") {
+                TextEncoding::TW
+            } else if name.ends_with(".kor.str") {
+                TextEncoding::KR
+            } else if name.ends_with(".jap.str") || core && name.ends_with(".jpn.str") {
+                TextEncoding::JP
+            } else {
+                has_usa |= name.ends_with(".usa.str");
+                continue;
+            };
+            tables.push((i, core, family));
         }
-
-        let target_str_suffix: Option<&str> = if has_chn {
-            Some(".chn.str")
-        } else if has_twn {
-            Some(".twn.str")
-        } else if has_usa {
-            Some(".kor.str")
-        } else if has_core_jpn {
-            Some(".jpn.str")
-        } else if has_kor {
-            Some(".kor.str")
-        } else {
-            None
-        };
-
-        let mut buffers: Vec<Vec<u8>> = Vec::new();
-        if let Some(suffix) = target_str_suffix {
-            // Prioritize large core string tables (`equipment`, `skill`, `quest`, `stackable`)
-            // so early TW builds with Korean comments in `aicharacter.kor.str` still classify cleanly.
-            let mut str_indices: Vec<usize> = self
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| {
-                    if f.data_len == 0 {
-                        return false;
-                    }
-                    let lower = f.name.to_ascii_lowercase();
-                    lower.ends_with(suffix) || (suffix == ".jpn.str" && lower.ends_with(".jap.str"))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            str_indices.sort_by_key(|&i| {
-                let lower = self.files[i].name.to_ascii_lowercase();
-                let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-                let core = matches!(
-                    base.split('.').next(),
-                    Some("equipment" | "skill" | "quest" | "stackable")
-                );
-                (!core, std::cmp::Reverse(self.files[i].data_len))
-            });
-            for i in str_indices {
-                let data = self.file_data(i);
-                if data.iter().any(|&b| b >= 0x80) {
-                    buffers.push(data.into_owned());
-                    if buffers.len() >= 16 {
+        // A regional table can be a tiny leftover in an otherwise complete
+        // localization. Prefer populated core tables; keep region order for
+        // comparable translations and retain sparse evidence for early builds.
+        tables.sort_by_key(|&(i, _, _)| std::cmp::Reverse(self.files[i].data_len));
+        let mut scratch = Vec::new();
+        for core_only in [true, false] {
+            // Ignore residual translations with less than a quarter of the
+            // best coverage. A capped sample can never displace a sufficiently
+            // populated first choice. Keep the legacy order on comparable data.
+            const COVERAGE_RATIO: usize = 4;
+            let mut candidates = Vec::with_capacity(4);
+            for family in [
+                TextEncoding::CN,
+                TextEncoding::TW,
+                TextEncoding::JP,
+                TextEncoding::KR,
+            ] {
+                if has_usa && family == TextEncoding::JP {
+                    continue;
+                }
+                let mut votes = EncodingVotes::default();
+                let mut remaining = MAX_SAMPLES;
+                for &(i, _, _) in tables
+                    .iter()
+                    .filter(|&&(_, core, lang)| core == core_only && lang == family)
+                    .take(16)
+                {
+                    self.with_file_data(i, &mut scratch, |data| {
+                        let mut samples = Vec::new();
+                        collect_non_comment_samples(data, &mut samples, remaining.min(2_000));
+                        remaining -= samples.len();
+                        votes.add(&samples);
+                    });
+                    if remaining == 0 {
                         break;
                     }
                 }
+                if let Some(profile) = votes.profile() {
+                    if candidates.is_empty() && votes.accepted() * COVERAGE_RATIO >= MAX_SAMPLES {
+                        return profile;
+                    }
+                    candidates.push((votes.accepted(), profile));
+                }
+            }
+            if let Some(best) = candidates.iter().map(|(count, _)| *count).max() {
+                let minimum = if best < MIN_TABLE_SAMPLES {
+                    1
+                } else {
+                    best.div_ceil(COVERAGE_RATIO).max(MIN_TABLE_SAMPLES)
+                };
+                if let Some((_, profile)) =
+                    candidates.into_iter().find(|(count, _)| *count >= minimum)
+                {
+                    return profile;
+                }
             }
         }
+        drop(scratch);
 
-        if buffers.is_empty() {
-            let mut scanned_non_empty = 0usize;
-            for (i, f) in self.files.iter().enumerate() {
-                if f.data_len == 0 || f.data_len > 256 * 1024 {
-                    continue;
-                }
-                let lower = f.name.to_ascii_lowercase();
-                if lower.contains(".jpn.") || !is_sample_text_ext(&lower) {
-                    continue;
-                }
-                let data = self.file_data(i);
-                if data.len() >= 2 && data[0] == 0xB0 && data[1] == 0xD0 {
-                    continue;
-                }
-                scanned_non_empty += 1;
-                if data.iter().any(|&b| b >= 0x80) {
-                    buffers.push(data.into_owned());
-                }
-                if buffers.len() >= 200 || scanned_non_empty >= 2000 {
-                    break;
-                }
+        let mut buffers = Vec::new();
+        let mut scanned_non_empty = 0usize;
+        for (i, f) in self.files.iter().enumerate() {
+            if f.data_len == 0 || f.data_len > 256 * 1024 {
+                continue;
+            }
+            let lower = f.name.to_ascii_lowercase();
+            if lower.contains(".jpn.") || !is_sample_text_ext(&lower) {
+                continue;
+            }
+            let data = self.file_data(i);
+            if data.len() >= 2 && data[0] == 0xB0 && data[1] == 0xD0 {
+                continue;
+            }
+            scanned_non_empty += 1;
+            if data.iter().any(|&b| b >= 0x80) {
+                buffers.push(data.into_owned());
+            }
+            if buffers.len() >= 200 || scanned_non_empty >= 2000 {
+                break;
             }
         }
 
         let mut line_samples: Vec<&[u8]> = Vec::new();
         for buf in &buffers {
-            collect_text_line_samples(buf, &mut line_samples, 20_000);
+            collect_non_comment_samples(buf, &mut line_samples, 20_000);
             if line_samples.len() >= 20_000 {
                 break;
+            }
+        }
+        if line_samples.is_empty() {
+            for buf in &buffers {
+                collect_text_line_samples(buf, &mut line_samples, 20_000);
             }
         }
         detect_encoding_profile(&line_samples)
@@ -1269,15 +1278,17 @@ impl ClassicPack {
             self.strtable.updated = false;
         }
         self.encoding = enc;
+        self.comment_encoding = enc;
         self.load_tables();
         self.bump_epoch();
     }
 
     pub const fn text_codec(&self) -> crate::core::text::mixed::TextCodec {
-        crate::core::text::mixed::TextCodec {
-            base: self.encoding,
-            comment: self.comment_encoding,
-        }
+        crate::core::text::mixed::TextCodec::for_archive(
+            self.encoding,
+            self.comment_encoding,
+            self.encoding_auto,
+        )
     }
 
     pub(crate) fn affects_script_names(&self, path: &str) -> bool {
@@ -1739,6 +1750,70 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tiny_translation_does_not_preempt_a_populated_core_table() {
+        let kr = TextEncoding::KR.encode(&"item>공격력 증가 장비\r".repeat(64));
+        let cn = TextEncoding::CN.encode(&"old>装备强化\r".repeat(10));
+        let pack = ClassicPack::from_memory_files(
+            b"test".to_vec(),
+            1,
+            0,
+            TextEncoding::CN,
+            &[
+                ("skill/skill.chn.str", &cn),
+                ("equipment/equipment.kor.str", &kr),
+            ],
+        );
+        assert_eq!(
+            pack.detect_auto_encoding_profile().primary,
+            TextEncoding::KR
+        );
+    }
+
+    #[test]
+    fn invalid_stringtable_evidence_does_not_force_cn() {
+        let mut table = StringTable::new(TextEncoding::CN);
+        table.add("x");
+        let mut raw = table.create_string_table();
+        *raw.last_mut().unwrap() = 0xff;
+        let kr = TextEncoding::KR.encode("key>공격력 증가 장비\n");
+        let pack = ClassicPack::from_memory_files(
+            b"test".to_vec(),
+            1,
+            0,
+            TextEncoding::CN,
+            &[
+                ("stringtable.bin", &raw),
+                ("equipment/equipment.kor.str", &kr),
+            ],
+        );
+        assert_eq!(
+            pack.detect_auto_encoding_profile().primary,
+            TextEncoding::KR
+        );
+    }
+
+    #[test]
+    fn auto_encoding_prefers_table_values_to_leftovers_and_comments() {
+        let cn = TextEncoding::CN.encode("name>装备强化 伤害增加\r");
+        let mut values = TextEncoding::CN.encode(&"// 道具说明 强化武器\r".repeat(40));
+        values.extend(TextEncoding::KR.encode("name>공격력 증가 장비\r"));
+        let pack = ClassicPack::from_memory_files(
+            b"test".to_vec(),
+            1,
+            0,
+            TextEncoding::CN,
+            &[
+                ("npc/npc.chn.str", &cn),
+                ("equipment/equipment.kor.str", &values),
+            ],
+        );
+        assert_eq!(
+            pack.detect_auto_encoding_profile().primary,
+            TextEncoding::KR
+        );
+    }
 
     #[test]
     fn auto_encoding_ignores_leftover_secondary_jpn_str_tables() {

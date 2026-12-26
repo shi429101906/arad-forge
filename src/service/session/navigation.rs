@@ -838,10 +838,7 @@ mod string_table_tests {
 
     #[test]
     fn cancellation_short_circuits_each_table_and_editor_stage() {
-        let codec = TextCodec {
-            base: TextEncoding::UTF8,
-            comment: TextEncoding::UTF8,
-        };
+        let codec = TextCodec::mixed(TextEncoding::UTF8, TextEncoding::UTF8);
         let checkpoints = AtomicUsize::new(0);
         prepare_table("a.str", b"[name]\nvalue", codec, || {
             checkpoints.fetch_add(1, Ordering::Relaxed);

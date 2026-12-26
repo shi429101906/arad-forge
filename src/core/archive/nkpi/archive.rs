@@ -1920,6 +1920,10 @@ impl NkpiArchive {
         })
     }
 
+    fn str_codec(&self) -> TextCodec {
+        TextCodec::for_archive(self.ansi_encoding, self.ansi_encoding, self.encoding_auto)
+    }
+
     fn decode_str_file(&self, path: &str) -> Option<String> {
         self.decode_str_checked(path, Default::default())
     }
@@ -1931,7 +1935,7 @@ impl NkpiArchive {
                 path,
                 raw,
                 entry.data_type == 3,
-                self.ansi_encoding,
+                self.str_codec(),
                 self.repairs_korean_text(),
                 cancel,
             )
@@ -1972,7 +1976,7 @@ impl NkpiArchive {
                         &raw,
                         entry.data_type,
                         |idx| self.resolve_string(idx),
-                        self.ansi_encoding,
+                        self.str_codec(),
                     );
                     if !parsed.is_empty() {
                         pairs = parsed;
@@ -2011,7 +2015,7 @@ impl NkpiArchive {
                     path,
                     edited,
                     is_utf16_type3,
-                    self.ansi_encoding,
+                    self.str_codec(),
                     hashes,
                     cancel,
                 );
@@ -2028,7 +2032,7 @@ impl NkpiArchive {
                     });
             }
         }
-        scan_str_groups(by_group, self.ansi_encoding, cancel, |group| {
+        scan_str_groups(by_group, self.str_codec(), cancel, |group| {
             self.decompress_chunk_uncached(group)
         });
         results
@@ -3101,7 +3105,7 @@ pub(in crate::core::archive) fn parse_nkpi_n_string_pairs(
     raw: &[u8],
     data_type: i32,
     resolve: impl Fn(i32) -> String,
-    ansi_enc: TextEncoding,
+    codec: TextCodec,
 ) -> Vec<(i32, String)> {
     if raw.is_empty() {
         return Vec::new();
@@ -3131,10 +3135,6 @@ pub(in crate::core::archive) fn parse_nkpi_n_string_pairs(
             return out;
         }
     }
-    let codec = TextCodec {
-        base: ansi_enc,
-        comment: ansi_enc,
-    };
     parse_text_n_string_lst(&decode_text_fast("n_string.lst", raw, codec))
 }
 
@@ -3546,7 +3546,7 @@ pub(in crate::core::archive) fn decode_solid_str(
     path: &str,
     raw: &[u8],
     utf16: bool,
-    encoding: TextEncoding,
+    codec: TextCodec,
     repair: bool,
     cancel: SearchCancel<'_>,
 ) -> Option<String> {
@@ -3555,14 +3555,7 @@ pub(in crate::core::archive) fn decode_solid_str(
         return None;
     }
     if !utf16 {
-        return Some(decode_text_fast(
-            path,
-            raw,
-            TextCodec {
-                base: encoding,
-                comment: encoding,
-            },
-        ));
+        return Some(decode_text_fast(path, raw, codec));
     }
     let mut decoder = encoding_rs::UTF_16LE.new_decoder_with_bom_removal();
     let mut text = String::with_capacity(raw.len());
@@ -3991,7 +3984,7 @@ mod tests {
                 "a.str",
                 &raw,
                 true,
-                TextEncoding::CN,
+                TextCodec::fixed(TextEncoding::CN),
                 false,
                 Default::default(),
             )
