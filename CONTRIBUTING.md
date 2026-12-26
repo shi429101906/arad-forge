@@ -52,11 +52,16 @@ cargo doc --locked --no-deps --document-private-items --no-default-features
 
 改 Rust 时，定向测试不能替代两套检查。逐项确认成功，失败先修复；[rustfmt.toml](rustfmt.toml) 指定 Unix 换行，不能把格式失败当作换行警告忽略。若格式化会改到他人的在途工作，先隔离自己的改动再检查。
 
-Windows CI 只在手动触发时运行。创建或更新 PR、合并到 `main` 都不会自动启动检查。有仓库写入权限的维护者可在 **Actions → Windows CI → Run workflow** 中选择要检查的分支，再点击 **Run workflow**。检查仓库内的 PR 时，选择 PR 的源分支，结果对应运行时该分支的最新提交，不是与 `main` 的模拟合并结果。
-
-在该次运行的 **Rust Clippy (Windows x64)** 中查看格式检查、全特性和无 GUI 两套 Clippy 结果。需要下载验证包时，请改用 [Windows Release](docs/release.md#构建与验收)。
-
 `--document-private-items` 让内部实现模块也参与文档检查。需要把程序交给他人测试时，按[本地构建与交付检查](docs/release.md)准备独立副本。
+
+### 按需运行 Windows CI
+
+提交到 `main` 的 PR 仍须通过 **Rust Clippy (Windows x64)**。创建 PR、推送新提交和合并到 `main` 不会自动运行 Windows CI。
+
+1. 先创建草稿 PR。准备合并时，在 PR 页面点击 **Ready for review**，触发格式检查、全特性和无 GUI 两套 Clippy 检查。检查对象是 PR 与 `main` 的模拟合并结果。
+2. 在 PR 的 **Checks** 中查看结果。如果 PR 已经处于待审状态，或上次检查后又有新提交，先点 **Convert to draft**，再点 **Ready for review** 检查最新提交。
+
+只想单独检查某个分支时，可在 **Actions → Windows CI → Run workflow** 选择分支并运行。这种手动运行不计入 PR 的必需检查。需要下载验证包时，请改用 [Windows Release](docs/release.md#构建与验收)。
 
 ## 真实样本与隐私
 

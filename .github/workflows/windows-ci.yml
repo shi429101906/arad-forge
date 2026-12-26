@@ -1,6 +1,10 @@
 name: Windows CI
 
 on:
+  # A manual branch run cannot satisfy the required PR check.
+  pull_request:
+    branches: [main]
+    types: [ready_for_review]
   workflow_dispatch:
 
 permissions:
