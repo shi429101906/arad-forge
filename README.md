@@ -52,6 +52,22 @@ cargo build --release --locked
 
 只需要 CLI 和 Stdio MCP 时，构建加 `--no-default-features`。
 
+### Linux
+
+需要 Rust 1.97 或更新版本。安装编译依赖后构建：
+
+```bash
+# Arch
+sudo pacman -S --needed base-devel pkgconf fontconfig wayland libxkbcommon
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev
+
+cargo build --release --locked
+./target/release/arad-forge
+```
+
+已知限制：暂不支持把条目拖出到其他程序；原生 Wayland 下暂不支持把文件拖入窗口。
+
 ## 文档
 
 - [用户指南](docs/user-guide.md) · [快捷键](docs/user-guide.md#快捷键) · [PVF / NPK 兼容性](docs/compatibility.md)

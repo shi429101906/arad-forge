@@ -1792,7 +1792,8 @@ fn offscreen_tree_and_search_unify_file_name_display_across_mixed_siblings() {
 
     let mut app = AradForgeApp::with_prefs(UserPrefs::default());
     app.show_right = false;
-    app.left_pane_width = 380.0;
+    // Linux fallback fonts are wider and would elide the longest name.
+    app.left_pane_width = if cfg!(windows) { 380.0 } else { 600.0 };
     app.load_source_sync(memory_pvf(&files));
     app.session.expand_ancestors(&rows[0].0);
     let mut ctx = Context::new(app.current_cpui_theme());
