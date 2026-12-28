@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 use encoding_rs::{BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS, UTF_8, UTF_16LE};
 
+#[cfg(not(windows))]
+mod zh_table;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EncodingChoice {
     #[default]
@@ -261,8 +264,22 @@ fn lcmap_chinese(source: &str, flags: u32) -> String {
         .to_owned()
 }
 
+/// Maps every character found in a sorted one-to-one table, mirroring the
+/// per-character behaviour of `LCMapStringEx` on platforms without it.
+#[cfg(not(windows))]
+fn map_chars(source: &str, table: &[(char, char)]) -> String {
+    source
+        .chars()
+        .map(|ch| {
+            table
+                .binary_search_by_key(&ch, |&(from, _)| from)
+                .map_or(ch, |index| table[index].1)
+        })
+        .collect()
+}
+
 /// Converts Simplified Chinese characters to Traditional Chinese via Win32 `LCMapStringEx`,
-/// returning the input unchanged on non-Windows platforms or error.
+/// or a built-in character table on other platforms.
 pub fn to_traditional(source: &str) -> String {
     #[cfg(windows)]
     {
@@ -271,12 +288,12 @@ pub fn to_traditional(source: &str) -> String {
     }
     #[cfg(not(windows))]
     {
-        source.to_owned()
+        map_chars(source, zh_table::SIMPLIFIED_TO_TRADITIONAL)
     }
 }
 
 /// Converts Traditional / Taiwan-variant Chinese characters to Simplified Chinese via
-/// Win32 `LCMapStringEx`, normalizing Taiwan orthographic variants (`鍊`/`裏`/`臺`) first.
+/// Win32 `LCMapStringEx` (a built-in table elsewhere), normalizing Taiwan orthographic variants (`鍊`/`裏`/`臺`) first.
 pub fn to_simplified(source: &str) -> String {
     if source.is_ascii() {
         return source.to_owned();
@@ -297,6 +314,6 @@ pub fn to_simplified(source: &str) -> String {
     }
     #[cfg(not(windows))]
     {
-        pre
+        map_chars(&pre, zh_table::TRADITIONAL_TO_SIMPLIFIED)
     }
 }
