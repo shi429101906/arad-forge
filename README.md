@@ -8,7 +8,7 @@ DNF 的本地 PVF / NPK 工作台，支持脚本编辑、游戏数据可视化�
 
 - **PVF 编辑**　搜索文件、正文和标签，沿大纲或引用跳转。内置 5,604 条标签注释，支持自定义书签、译名、备注及 JSON 导入导出。批量改动可预检和对比，支持撤销、恢复草稿、校验另存。
 - **游戏数据**　浏览 NPC 商店、商城、世界掉落、物品图鉴、NPC 图鉴、技能树和任务链。可编辑的字段能在表单里直接修改。
-- **地图与媒体**　挂载 NPK 查看地图的基础层、扩展层、背景和对象。预览 ANI 和 IMG、导出 PNG，在 Windows 上试听 WAV 和 Ogg/Vorbis。
+- **地图与媒体**　挂载 NPK 查看地图的基础层、扩展层、背景和对象。预览 ANI 和 IMG、导出 PNG，在 Windows 和 Linux 上试听 WAV 和 Ogg/Vorbis。
 - **命令行**　用 CLI 查询、校验和编辑封包，用 JSONL 在同一会话批量操作。
 
 ## AI 协助
@@ -58,13 +58,15 @@ cargo build --release --locked
 
 ```bash
 # Arch
-sudo pacman -S --needed base-devel pkgconf fontconfig wayland libxkbcommon
+sudo pacman -S --needed base-devel pkgconf fontconfig wayland libxkbcommon alsa-lib
 # Debian / Ubuntu
-sudo apt install build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev
+sudo apt install build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libasound2-dev
 
 cargo build --release --locked
 ./target/release/arad-forge
 ```
+
+试听使用 ALSA 默认设备。Arch 上使用 PipeWire 时需安装 `pipewire-alsa`，使用 PulseAudio 时需安装 `pulseaudio-alsa`。
 
 已知限制：暂不支持把条目拖出到其他程序；原生 Wayland 下暂不支持把文件拖入窗口。
 
