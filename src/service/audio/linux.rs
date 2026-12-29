@@ -29,12 +29,12 @@ struct Transport {
     audio: Arc<DecodedAudio>,
     /// Next frame to hand to the device, or the resume point while paused.
     cursor: usize,
-    /// The frame where play began; it becomes audible at `audible_at`.
-    floor: usize,
+    /// The first frame in the current continuous run of submitted audio.
+    anchor_frame: usize,
     audible_at: Instant,
     volume: u32,
     playing: bool,
-    failed: bool,
+    failure: Option<alsa::Error>,
     /// Bumped by every control call so the worker discards queued audio.
     generation: u64,
     quit: bool,
@@ -45,11 +45,11 @@ impl Transport {
         Self {
             audio,
             cursor: 0,
-            floor: 0,
+            anchor_frame: 0,
             audible_at: Instant::now(),
             volume: 100,
             playing: false,
-            failed: false,
+            failure: None,
             generation: 0,
             quit: false,
         }
@@ -60,36 +60,40 @@ impl Transport {
     }
 
     fn start(&mut self, frame: usize, now: Instant) {
-        (self.cursor, self.floor) = (frame, frame);
+        (self.cursor, self.anchor_frame) = (frame, frame);
         self.audible_at = now;
         self.playing = true;
     }
 
-    fn fill(&self, out: &mut [i16]) {
-        out.fill(0);
+    fn fill(&self, out: &mut [i16]) -> usize {
         if !self.playing || self.cursor >= self.frames() {
-            return;
+            return 0;
         }
         let channels = usize::from(self.audio.channels);
         let source = &self.audio.samples[self.cursor * channels..];
-        let count = source.len().min(out.len()) / channels * channels;
+        let frames = source.len().min(out.len()) / channels;
+        let count = frames * channels;
         if self.volume >= 100 {
             out[..count].copy_from_slice(&source[..count]);
+        } else if self.volume == 0 {
+            out[..count].fill(0);
         } else {
             let gain = self.volume as f32 / 100.0;
             for (target, &sample) in out.iter_mut().zip(&source[..count]) {
                 *target = (f32::from(sample) * gain) as i16;
             }
         }
+        frames
     }
 
-    // Rendering a chunk does not submit it. A partial write advances by the
-    // number of accepted frames, never by the padded length of the chunk.
     fn submitted(&mut self, frames: usize, now: Instant) {
-        if self.cursor == self.floor {
+        // If the estimated queue ran dry, elapsed wall time during the gap
+        // must not count as playback of audio that was only just submitted.
+        if self.position(now) == self.cursor {
+            self.anchor_frame = self.cursor;
             self.audible_at = now + OUTPUT_LATENCY;
         }
-        self.cursor = (self.cursor + frames).min(self.frames());
+        self.cursor += frames;
     }
 
     /// The frame being heard: elapsed time, never past what was handed over.
@@ -98,12 +102,9 @@ impl Transport {
             return self.cursor;
         }
         let rate = f64::from(self.audio.sample_rate);
-        let offset = match now.checked_duration_since(self.audible_at) {
-            Some(after) => after.as_secs_f64(),
-            None => -self.audible_at.duration_since(now).as_secs_f64(),
-        };
-        let frame = (self.floor as f64 + offset * rate).max(0.0) as usize;
-        frame.clamp(self.floor, self.cursor)
+        let offset = now.saturating_duration_since(self.audible_at).as_secs_f64();
+        let frames = (offset * rate) as usize;
+        self.anchor_frame + frames.min(self.cursor - self.anchor_frame)
     }
 }
 
@@ -155,18 +156,18 @@ fn feed(pcm: &PCM, shared: &Shared, channels: usize, rate: u32) -> alsa::Result<
             pcm.prepare()?;
             continue;
         }
-        if !transport.playing || transport.cursor >= transport.frames() {
+        let chunk_frames = transport.fill(&mut chunk);
+        if chunk_frames == 0 {
             drop(wake.wait(transport).unwrap_or_else(PoisonError::into_inner));
             continue;
         }
-        transport.fill(&mut chunk);
         drop(transport);
 
         let mut written = 0;
         let mut progressed = Instant::now();
         let mut reset_since_progress = false;
-        while written < period {
-            let frames = match io.writei(&chunk[written * channels..]) {
+        while written < chunk_frames {
+            let frames = match io.writei(&chunk[written * channels..chunk_frames * channels]) {
                 Ok(frames) => frames,
                 Err(error) if error.errno() == EAGAIN => 0,
                 Err(error) => {
@@ -187,7 +188,7 @@ fn feed(pcm: &PCM, shared: &Shared, channels: usize, rate: u32) -> alsa::Result<
                 // A permanently blocked device must not keep the UI playing
                 // forever. Allow one reset between successful writes.
                 if reset_since_progress {
-                    return Err(alsa::Error::new("snd_pcm_writei", EAGAIN));
+                    return Err(alsa::Error::new("snd_pcm_writei (stalled)", EAGAIN));
                 }
                 reset_since_progress = true;
                 drop(transport);
@@ -217,8 +218,11 @@ impl AudioPlayer {
         let worker = std::thread::Builder::new()
             .name("arad-audio".into())
             .spawn(move || {
-                if feed(&pcm, &worker_shared, channels, rate).is_err() {
-                    lock(&worker_shared.0).failed = true;
+                if let Err(error) = feed(&pcm, &worker_shared, channels, rate) {
+                    let mut transport = lock(&worker_shared.0);
+                    transport.cursor = transport.position(Instant::now());
+                    transport.playing = false;
+                    transport.failure = Some(error);
                 }
             })
             .map_err(device_error)?;
@@ -231,8 +235,8 @@ impl AudioPlayer {
     /// Applies a transport change and wakes the worker.
     fn control(&self, change: impl FnOnce(&mut Transport)) -> Result<(), String> {
         let mut transport = lock(&self.shared.0);
-        if transport.failed {
-            return Err(device_error("设备已断开"));
+        if let Some(error) = &transport.failure {
+            return Err(device_error(error));
         }
         change(&mut transport);
         transport.generation += 1;
@@ -266,7 +270,7 @@ impl AudioPlayer {
     pub fn stop(&mut self) -> Result<(), String> {
         self.control(|transport| {
             transport.playing = false;
-            (transport.cursor, transport.floor) = (0, 0);
+            (transport.cursor, transport.anchor_frame) = (0, 0);
         })
     }
 
@@ -277,15 +281,15 @@ impl AudioPlayer {
     }
 
     pub(crate) fn check_device(&self) -> Result<(), String> {
-        if lock(&self.shared.0).failed {
-            return Err(device_error("设备已断开"));
+        if let Some(error) = &lock(&self.shared.0).failure {
+            return Err(device_error(error));
         }
         Ok(())
     }
 
     pub fn is_playing(&self) -> bool {
         let t = lock(&self.shared.0);
-        t.playing && !t.failed && t.position(Instant::now()) < t.frames()
+        t.playing && t.position(Instant::now()) < t.frames()
     }
 }
 
@@ -319,28 +323,39 @@ mod tests {
         let now = Instant::now();
         transport.start(0, now);
         let mut out = [0i16; 1200];
-        transport.fill(&mut out);
         let first_write = now + Duration::from_millis(500);
         assert_eq!(transport.position(first_write), 0);
+        assert_eq!(transport.fill(&mut out), 600);
         transport.submitted(100, first_write);
         let audible = first_write + OUTPUT_LATENCY;
         assert_eq!(transport.position(first_write), 0);
-        assert_eq!(
-            transport.position(audible + Duration::from_millis(200)),
-            100
-        );
-        transport.submitted(500, audible + Duration::from_millis(200));
+        transport.submitted(500, audible + Duration::from_millis(50));
         assert_eq!(
             transport.position(audible + Duration::from_millis(250)),
             250
         );
-        transport.fill(&mut out);
+        assert_eq!(transport.fill(&mut out), 400);
         assert_eq!(out[0], 1200);
-        transport.submitted(600, audible + Duration::from_millis(600));
+        transport.submitted(400, audible + Duration::from_millis(400));
         assert_eq!(transport.cursor, 1000);
-        transport.fill(&mut out);
-        assert_eq!(out, [0; 1200]);
-        assert_eq!(transport.position(now + Duration::from_secs(5)), 1000);
+        assert_eq!(transport.fill(&mut out), 0);
+        assert_eq!(transport.position(audible + Duration::from_secs(1)), 1000);
+    }
+
+    #[test]
+    fn resumed_writes_do_not_count_the_starvation_gap_as_played_audio() {
+        let mut transport = transport();
+        let now = Instant::now();
+        transport.start(0, now);
+        transport.submitted(100, now);
+        let after_gap = now + Duration::from_millis(900);
+        assert_eq!(transport.position(after_gap), 100);
+        transport.submitted(100, after_gap);
+        assert_eq!(transport.position(after_gap), 100);
+        assert_eq!(
+            transport.position(after_gap + OUTPUT_LATENCY + Duration::from_millis(50)),
+            150
+        );
     }
 
     #[test]
@@ -350,10 +365,9 @@ mod tests {
         transport.volume = 50;
         transport.start(10, now);
         let mut out = [7i16; 4];
-        transport.fill(&mut out);
+        assert_eq!(transport.fill(&mut out), 2);
         assert_eq!(out, [10, 10, 11, 11]);
         transport.playing = false;
-        transport.fill(&mut out);
-        assert_eq!(out, [0; 4]);
+        assert_eq!(transport.fill(&mut out), 0);
     }
 }
