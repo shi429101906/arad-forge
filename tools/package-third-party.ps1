@@ -1,6 +1,6 @@
 # Collect upstream license and attribution files from the locked Cargo sources.
 param(
-    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu')]
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl')]
     [string] $Target = 'x86_64-pc-windows-msvc',
     [string] $Destination = 'dist/third-party'
 )

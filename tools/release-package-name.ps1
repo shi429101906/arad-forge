@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('windows-x64', 'linux-x64')]
+    [ValidateSet('windows-x64', 'linux-x64', 'linux-x64-musl')]
     [string] $Platform,
     [string] $Tag,
     [string] $Commit

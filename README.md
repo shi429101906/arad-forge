@@ -37,7 +37,9 @@ DNF 的本地 PVF / NPK 工作台，支持脚本编辑、游戏数据可视化�
 
 ## 快速开始
 
-从 [Releases](https://github.com/shoval-dev/arad-forge/releases) 下载对应系统的 x64 发行包。Windows 解压后运行 `arad-forge.exe`，Linux 解包后运行 `./arad-forge`。按 `Ctrl+O` 打开 PVF 或 NPK，按 `Ctrl+P` 找文件。改完按 `Ctrl+S` 应用修改，按 `Ctrl+Shift+S` 另存副本。命令行可用 `arad-forge status Script.pvf --json` 查封包能力，或用 `arad-forge verify Script.pvf --json` 校验。
+从 [Releases](https://github.com/shoval-dev/arad-forge/releases) 下载对应系统的 x64 发行包。Windows 解压后运行 `arad-forge.exe`。Linux 解包后运行 `./arad-forge`：Ubuntu、Debian 等 glibc 发行版选择 `linux-x64`，Alpine 选择动态链接的 `linux-x64-musl`。[查看 Linux 运行依赖](docs/release.md#linux-运行环境)。
+
+按 `Ctrl+O` 打开 PVF 或 NPK，按 `Ctrl+P` 找文件。改完按 `Ctrl+S` 应用修改，按 `Ctrl+Shift+S` 另存副本。命令行可用 `arad-forge status Script.pvf --json` 查封包能力，或用 `arad-forge verify Script.pvf --json` 校验。
 
 [首次编辑与另存](docs/user-guide.md#应用与另存) · [生成练习封包](docs/pvf-recovery.md#从零建立并运行实验)
 

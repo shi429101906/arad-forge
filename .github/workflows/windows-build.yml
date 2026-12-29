@@ -101,99 +101,25 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  build-linux:
-    name: Build Linux x64 (GUI)
-    runs-on: ubuntu-24.04
-    outputs:
-      package_name: ${{ steps.package_name.outputs.name }}
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Install system libraries and X11 smoke-test tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libasound2-dev fonts-noto-cjk xvfb xauth x11-utils
-      - name: Install Rust stable (GNU)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-x86_64-unknown-linux-gnu
-      - name: Resolve Linux tarball name
-        id: package_name
-        shell: pwsh
-        run: |
-          $tag = if ($env:GITHUB_EVENT_NAME -eq 'push') { $env:GITHUB_REF_NAME }
-          $name = ./tools/release-package-name.ps1 -Platform linux-x64 -Tag $tag -Commit $env:GITHUB_SHA
-          "PACKAGE_NAME=$name" >> $env:GITHUB_ENV
-          "name=$name" >> $env:GITHUB_OUTPUT
-      - name: Build GUI
-        shell: pwsh
-        env:
-          ABOUT_AUTHOR: ${{ vars.ARAD_FORGE_ABOUT_AUTHOR }}
-        run: |
-          if ($env:ABOUT_AUTHOR) {
-            Set-Content -LiteralPath assets/about-author.local.txt -Value $env:ABOUT_AUTHOR -Encoding utf8
-          }
-          cargo build --release --locked --bin arad-forge
-          if ($LASTEXITCODE -ne 0) { throw 'GUI build failed' }
-      - name: Stage GUI files and licenses
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item README.md, LICENSE dist/
-          ./tools/package-third-party.ps1 -Target x86_64-unknown-linux-gnu
-      - name: Package GUI
-        run: |
-          install -m 755 target/release/arad-forge dist/arad-forge
-          tar -czf "$PACKAGE_NAME" -C dist arad-forge README.md LICENSE third-party
-      - name: Verify tarball notices and smoke-test GUI
-        run: |
-          set -euo pipefail
-          export SMOKE_ROOT
-          SMOKE_ROOT=$(mktemp -d "$RUNNER_TEMP/arad-forge-tar-check.XXXXXX")
-          tar -xzf "$PACKAGE_NAME" -C "$SMOKE_ROOT"
-          test -x "$SMOKE_ROOT/arad-forge"
-          pwsh -NoProfile -File tools/verify-release-notices.ps1 -Directory "$SMOKE_ROOT" -WithOpenCC
-          export XDG_CONFIG_HOME="$SMOKE_ROOT/config" XDG_CACHE_HOME="$SMOKE_ROOT/cache"
-          "$SMOKE_ROOT/arad-forge" --version
-          env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 LC_ALL=C xvfb-run -a bash <<'BASH'
-          set -euo pipefail
-          log="$SMOKE_ROOT/gui.log"
-          "$SMOKE_ROOT/arad-forge" >"$log" 2>&1 &
-          pid=$!
-          cleanup() {
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          for ((attempt=0; attempt<60; attempt++)); do
-            if ! kill -0 "$pid" 2>/dev/null; then break; fi
-            if xwininfo -name AradForge 2>/dev/null | grep -F 'Map State: IsViewable'; then exit 0; fi
-            sleep 0.25
-          done
-          cat "$log"
-          echo 'The extracted GUI did not open a visible X11 window' >&2
-          exit 1
-          BASH
-      - name: Upload GUI artifact
-        uses: actions/upload-artifact@v7
-        with:
-          archive: false
-          path: ${{ env.PACKAGE_NAME }}
-          if-no-files-found: error
-          retention-days: 30
+  build-linux-gnu:
+    uses: ./.github/workflows/linux-release.yml
+    with:
+      platform: linux-x64
+
+  build-linux-musl:
+    uses: ./.github/workflows/linux-release.yml
+    with:
+      platform: linux-x64-musl
 
   release:
     name: Publish GUI release
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux-gnu, build-linux-musl]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     env:
       ZIP_NAME: ${{ needs.build-windows.outputs.package_name }}
-      TARBALL_NAME: ${{ needs.build-linux.outputs.package_name }}
+      GNU_TARBALL_NAME: ${{ needs.build-linux-gnu.outputs.package_name }}
+      MUSL_TARBALL_NAME: ${{ needs.build-linux-musl.outputs.package_name }}
     permissions:
       contents: write
     steps:
@@ -202,19 +128,24 @@ jobs:
         with:
           name: ${{ env.ZIP_NAME }}
           skip-decompress: true
-      - name: Download Linux artifact
+      - name: Download Linux GNU artifact
         uses: actions/download-artifact@v8
         with:
-          name: ${{ env.TARBALL_NAME }}
+          name: ${{ env.GNU_TARBALL_NAME }}
           skip-decompress: true
-      - name: Verify both draft assets and publish
+      - name: Download Linux musl artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.MUSL_TARBALL_NAME }}
+          skip-decompress: true
+      - name: Verify all draft assets and publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           export GH_REPO="$GITHUB_REPOSITORY"
-          packages=("$ZIP_NAME" "$TARBALL_NAME")
+          packages=("$ZIP_NAME" "$GNU_TARBALL_NAME" "$MUSL_TARBALL_NAME")
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
             if [[ "$draft" != true ]]; then
               echo "Release $TAG is already published" >&2
