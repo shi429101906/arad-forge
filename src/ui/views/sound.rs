@@ -193,7 +193,7 @@ impl SoundPreviewState {
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         if !self.stages.is_empty() {
-            return Err("音频播放目前仅支持 Windows".into());
+            return Err("音频播放目前仅支持 Windows 和 Linux".into());
         }
         if self.stages.is_empty() {
             self.active_id = None;

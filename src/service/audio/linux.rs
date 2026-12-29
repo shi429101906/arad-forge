@@ -24,7 +24,7 @@ const OUTPUT_LATENCY: Duration = Duration::from_millis(40);
 /// A device that accepts nothing for this long is reset.
 const STALL_LIMIT: Duration = Duration::from_millis(300);
 
-/// Playback state shared with the device callback. Frames are per channel.
+/// Playback state shared with the device worker. Frames are per channel.
 struct Transport {
     audio: Arc<DecodedAudio>,
     /// Next frame to hand to the device, or the resume point while paused.
@@ -65,7 +65,7 @@ impl Transport {
         self.playing = true;
     }
 
-    fn fill(&mut self, out: &mut [i16], latency: Duration, now: Instant) {
+    fn fill(&self, out: &mut [i16]) {
         out.fill(0);
         if !self.playing || self.cursor >= self.frames() {
             return;
@@ -81,10 +81,15 @@ impl Transport {
                 *target = (f32::from(sample) * gain) as i16;
             }
         }
+    }
+
+    // Rendering a chunk does not submit it. A partial write advances by the
+    // number of accepted frames, never by the padded length of the chunk.
+    fn submitted(&mut self, frames: usize, now: Instant) {
         if self.cursor == self.floor {
-            self.audible_at = now + latency;
+            self.audible_at = now + OUTPUT_LATENCY;
         }
-        self.cursor += count / channels;
+        self.cursor = (self.cursor + frames).min(self.frames());
     }
 
     /// The frame being heard: elapsed time, never past what was handed over.
@@ -124,59 +129,74 @@ fn open_device(channels: u16, rate: u32) -> alsa::Result<PCM> {
         params.set_period_time_near(PERIOD_MICROS, ValueOr::Nearest)?;
         pcm.hw_params(&params)?;
         let software = pcm.sw_params_current()?;
-        // Start on the first period so very short clips are not held back.
-        software.set_start_threshold(pcm.hw_params_current()?.get_period_size()?)?;
+        // ALSA may round the period up. A short clip can be smaller than
+        // that period and never trigger another write.
+        software.set_start_threshold(1)?;
         pcm.sw_params(&software)?;
     }
     Ok(pcm)
 }
 
 fn feed(pcm: &PCM, shared: &Shared, channels: usize, rate: u32) -> alsa::Result<()> {
-    let period = (rate as usize / 20).max(1);
+    let period = (u64::from(rate) * u64::from(PERIOD_MICROS) / 1_000_000).max(1) as usize;
     let mut chunk = vec![0i16; period * channels];
     let io = pcm.io_i16()?;
     let mut generation = 0;
     let (mutex, wake) = shared;
     loop {
-        let mut transport = lock(mutex);
+        let transport = lock(mutex);
         if transport.quit {
             return Ok(());
         }
         if transport.generation != generation {
             generation = transport.generation;
+            drop(transport);
             pcm.drop()?;
             pcm.prepare()?;
+            continue;
         }
         if !transport.playing || transport.cursor >= transport.frames() {
             drop(wake.wait(transport).unwrap_or_else(PoisonError::into_inner));
             continue;
         }
-        transport.fill(&mut chunk, OUTPUT_LATENCY, Instant::now());
+        transport.fill(&mut chunk);
         drop(transport);
 
         let mut written = 0;
         let mut progressed = Instant::now();
+        let mut reset_since_progress = false;
         while written < period {
-            match io.writei(&chunk[written * channels..]) {
-                Ok(frames) => {
-                    written += frames;
-                    progressed = Instant::now();
+            let frames = match io.writei(&chunk[written * channels..]) {
+                Ok(frames) => frames,
+                Err(error) if error.errno() == EAGAIN => 0,
+                Err(error) => {
+                    pcm.try_recover(error, true)?;
+                    0
                 }
-                Err(error) if error.errno() == EAGAIN => {
-                    let transport = lock(mutex);
-                    if transport.quit || transport.generation != generation {
-                        break;
-                    }
-                    if progressed.elapsed() >= STALL_LIMIT {
-                        pcm.drop()?;
-                        pcm.prepare()?;
-                        progressed = Instant::now();
-                    }
-                    // Control calls notify, so pause and stop stay responsive.
-                    drop(wake.wait_timeout(transport, Duration::from_millis(5)));
+            };
+            let mut transport = lock(mutex);
+            if transport.quit || transport.generation != generation {
+                break; // A control call superseded this chunk during writei.
+            }
+            if frames > 0 {
+                progressed = Instant::now();
+                reset_since_progress = false;
+                transport.submitted(frames, progressed);
+                written += frames;
+            } else if progressed.elapsed() >= STALL_LIMIT {
+                // A permanently blocked device must not keep the UI playing
+                // forever. Allow one reset between successful writes.
+                if reset_since_progress {
+                    return Err(alsa::Error::new("snd_pcm_writei", EAGAIN));
                 }
-                // Underruns and suspends recover; a lost device does not.
-                Err(error) => pcm.try_recover(error, true)?,
+                reset_since_progress = true;
+                drop(transport);
+                pcm.drop()?;
+                pcm.prepare()?;
+                progressed = Instant::now();
+            } else {
+                // Zero writes must yield too. Controls wake this wait early.
+                drop(wake.wait_timeout(transport, Duration::from_millis(5)));
             }
         }
     }
@@ -256,16 +276,16 @@ impl AudioPlayer {
         (transport.position(Instant::now()) as f64 / rate).min(transport.audio.duration_seconds())
     }
 
+    pub(crate) fn check_device(&self) -> Result<(), String> {
+        if lock(&self.shared.0).failed {
+            return Err(device_error("设备已断开"));
+        }
+        Ok(())
+    }
+
     pub fn is_playing(&self) -> bool {
-        let (playing, failed, duration) = {
-            let transport = lock(&self.shared.0);
-            (
-                transport.playing,
-                transport.failed,
-                transport.audio.duration_seconds(),
-            )
-        };
-        playing && !failed && self.position() < duration
+        let t = lock(&self.shared.0);
+        t.playing && !t.failed && t.position(Instant::now()) < t.frames()
     }
 }
 
@@ -297,14 +317,28 @@ mod tests {
     fn position_trails_the_device_by_its_latency_and_reaches_the_end() {
         let mut transport = transport();
         let now = Instant::now();
-        let latency = Duration::from_millis(100);
         transport.start(0, now);
         let mut out = [0i16; 1200];
-        transport.fill(&mut out, latency, now);
-        assert_eq!(transport.position(now), 0);
-        assert_eq!(transport.position(now + latency * 3), 200);
-        transport.fill(&mut out, latency, now + Duration::from_millis(600));
-        transport.fill(&mut out, latency, now + Duration::from_millis(900));
+        transport.fill(&mut out);
+        let first_write = now + Duration::from_millis(500);
+        assert_eq!(transport.position(first_write), 0);
+        transport.submitted(100, first_write);
+        let audible = first_write + OUTPUT_LATENCY;
+        assert_eq!(transport.position(first_write), 0);
+        assert_eq!(
+            transport.position(audible + Duration::from_millis(200)),
+            100
+        );
+        transport.submitted(500, audible + Duration::from_millis(200));
+        assert_eq!(
+            transport.position(audible + Duration::from_millis(250)),
+            250
+        );
+        transport.fill(&mut out);
+        assert_eq!(out[0], 1200);
+        transport.submitted(600, audible + Duration::from_millis(600));
+        assert_eq!(transport.cursor, 1000);
+        transport.fill(&mut out);
         assert_eq!(out, [0; 1200]);
         assert_eq!(transport.position(now + Duration::from_secs(5)), 1000);
     }
@@ -316,10 +350,10 @@ mod tests {
         transport.volume = 50;
         transport.start(10, now);
         let mut out = [7i16; 4];
-        transport.fill(&mut out, Duration::ZERO, now);
+        transport.fill(&mut out);
         assert_eq!(out, [10, 10, 11, 11]);
         transport.playing = false;
-        transport.fill(&mut out, Duration::ZERO, now);
+        transport.fill(&mut out);
         assert_eq!(out, [0; 4]);
     }
 }

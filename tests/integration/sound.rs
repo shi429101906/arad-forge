@@ -166,9 +166,9 @@ fn loose_sound_prefers_exact_spelling_and_rejects_ambiguous_fallbacks() {
     assert!(lib.decode("HIT.WAV", 0).unwrap_err().contains("冲突"));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "gui")))]
 #[test]
-#[ignore = "opens Windows output device at zero volume"]
+#[ignore = "opens the output device at zero volume"]
 fn sound_single_shot_stops_at_original_duration() {
     use arad_forge::{
         core::media::audio::{AudioFormat, DecodedAudio},

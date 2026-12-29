@@ -65,6 +65,9 @@ impl Transport {
 
 #[cfg(any(windows, target_os = "linux", test))]
 pub(super) trait Output {
+    fn check_device(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn position(&self) -> f64;
     fn play_from(&mut self, position: f64, volume: u32) -> Result<(), String>;
     fn pause(&mut self) -> Result<(), String>;
@@ -74,6 +77,10 @@ pub(super) trait Output {
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Output for AudioPlayer {
+    #[cfg(target_os = "linux")]
+    fn check_device(&self) -> Result<(), String> {
+        AudioPlayer::check_device(self)
+    }
     fn position(&self) -> f64 {
         self.position()
     }
@@ -106,6 +113,12 @@ impl Transport {
     }
 
     fn tick(&mut self, player: &mut impl Output, duration: f64) -> Result<(), String> {
+        // An asynchronous worker failure freezes the cursor short of the end.
+        // Surface it once instead of polling forever or looping a failed voice.
+        if let Err(error) = player.check_device() {
+            self.playback = Playback::Stopped;
+            return Err(error);
+        }
         let was_playing = self.playback == Playback::Playing;
         if was_playing && self.queued_gain != self.gain() {
             // Freeze before reading the cursor. Silent PCM would keep advancing
@@ -484,7 +497,7 @@ impl AudioViewerState {
 
     #[cfg(not(any(windows, target_os = "linux")))]
     fn start(&mut self) -> Result<(), String> {
-        Err("当前平台支持音频解析；内置播放目前仅支持 Windows".into())
+        Err("当前平台支持音频解析；内置播放目前仅支持 Windows 和 Linux".into())
     }
 
     fn record(&mut self, result: Result<(), String>) {
@@ -882,6 +895,7 @@ mod transport_tests {
         cursor: f64,
         calls: Vec<Call>,
         fail_next: bool,
+        disconnected: bool,
     }
 
     impl Recorder {
@@ -895,6 +909,12 @@ mod transport_tests {
     }
 
     impl Output for Recorder {
+        fn check_device(&self) -> Result<(), String> {
+            if self.disconnected {
+                return Err("device disconnected".into());
+            }
+            Ok(())
+        }
         fn position(&self) -> f64 {
             self.cursor
         }
@@ -924,6 +944,16 @@ mod transport_tests {
         output.calls.clear();
         output.cursor = 2.5;
         (transport, output)
+    }
+
+    #[test]
+    fn failed_worker_stops_polling_without_looping() {
+        let (mut transport, mut output) = playing();
+        transport.looping = true;
+        output.disconnected = true;
+        assert!(transport.tick(&mut output, END).is_err());
+        assert_eq!(transport.playback, Playback::Stopped);
+        assert!(output.calls.is_empty());
     }
 
     fn dragging() -> (Transport, Recorder) {

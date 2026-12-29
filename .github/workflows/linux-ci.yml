@@ -39,7 +39,10 @@ jobs:
         run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Tests
         run: |
-          # Runners have no sound card; the audio panel test needs a default device.
-          printf 'pcm.!default { type null }\n' > "$HOME/.asoundrc"
+          # Exercise native transport without a physical output device.
+          export ALSA_CONFIG_PATH="$RUNNER_TEMP/alsa-null.conf"
+          printf 'pcm.!default { type null }\n' > "$ALSA_CONFIG_PATH"
           cargo test --locked
+          cargo test --locked --lib native_status_mute -- --ignored --test-threads=1
+          cargo test --locked --test integration -- native_audio_transport sound_single_shot_stops_at_original_duration --ignored --test-threads=1
           cargo test --locked --no-default-features
