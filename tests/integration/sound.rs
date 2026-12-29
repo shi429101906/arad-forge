@@ -110,6 +110,62 @@ fn sound_library_uses_matching_client_and_preserves_rate() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn sound_library_matches_client_names_and_each_loose_path_component() {
+    use arad_forge::service::sound::SoundLibrary;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("client");
+    std::fs::create_dir_all(root.join("sOUNDPACKS")).unwrap();
+    std::fs::create_dir_all(root.join("MuSiC/地图/Town")).unwrap();
+    // A nearer, case-mismatched config takes priority over a parent's exact name.
+    std::fs::write(dir.path().join("audio.xml"), "invalid").unwrap();
+    std::fs::write(
+        root.join("Audio.XML"),
+        r#"<AudioTagDatabase>
+        <EFFECT ID="hit" FILE="Sounds\Hit.WAV"/>
+        <MUSIC ID="bgm" FILE="music\地图/tOwn/intro.wav"/>
+        <MUSIC ID="bad" FILE="Music/../intro.wav"/>
+    </AudioTagDatabase>"#,
+    )
+    .unwrap();
+    let wav = super::media_audio::pcm_wav();
+    std::fs::write(
+        root.join("sOUNDPACKS/Pack.nPk"),
+        super::fixtures::build_synthetic_npk(&[("sounds/hit.wav", &wav)]),
+    )
+    .unwrap();
+    std::fs::write(root.join("MuSiC/地图/Town/Intro.WaV"), &wav).unwrap();
+    let lib = SoundLibrary::open(&root.join("Script.pvf")).unwrap();
+    for id in ["hit", "bgm", "MUSIC/地图/TOWN/INTRO.WAV"] {
+        assert_eq!(
+            lib.decode(id, 0).unwrap()[0][0].samples,
+            [-32768, 0, 32512, -16384]
+        );
+    }
+    assert!(lib.decode("bad", 0).unwrap_err().contains("无效"));
+    assert!(
+        lib.decode("Music/missing.wav", 0)
+            .unwrap_err()
+            .contains("不存在")
+    );
+}
+
+#[test]
+fn loose_sound_prefers_exact_spelling_and_rejects_ambiguous_fallbacks() {
+    use arad_forge::service::sound::SoundLibrary;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("audio.xml"), "<AudioTagDatabase/>").unwrap();
+    std::fs::write(root.join("Hit.wav"), super::media_audio::pcm_wav()).unwrap();
+    if root.join("hit.wav").exists() {
+        return; // This filesystem does not support case-distinct siblings.
+    }
+    std::fs::write(root.join("hit.wav"), b"invalid").unwrap();
+    let lib = SoundLibrary::open(root).unwrap();
+    assert!(lib.decode("Hit.wav", 0).is_ok());
+    assert!(lib.decode("HIT.WAV", 0).unwrap_err().contains("冲突"));
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "opens Windows output device at zero volume"]
