@@ -322,6 +322,7 @@ fn safe_path(raw: &str) -> Result<String, String> {
 fn client_child(
     dir: &Path,
     name: &str,
+    matches_type: fn(&Path) -> bool,
     active: &impl Fn() -> bool,
 ) -> Result<Option<PathBuf>, String> {
     // A bare relative source (e.g. Script.pvf) has an empty parent. Unlike
@@ -332,7 +333,7 @@ fn client_child(
         dir
     };
     let exact = dir.join(name);
-    if exact.exists() {
+    if matches_type(&exact) {
         return Ok(Some(exact));
     }
     let mut found = None;
@@ -344,10 +345,14 @@ fn client_child(
             return Err("声音查找已取消".into());
         }
         if entry.file_name().eq_ignore_ascii_case(name) {
+            let path = entry.path();
+            if !matches_type(&path) {
+                continue;
+            }
             if found.is_some() {
                 return Err(format!("声音资源名称大小写冲突: {name}"));
             }
-            found = Some(entry.path());
+            found = Some(path);
         }
     }
     Ok(found)
@@ -360,9 +365,18 @@ fn loose_file(root: &Path, path: &str, active: &impl Fn() -> bool) -> Result<Pat
         return Ok(exact);
     }
     let mut file = root.to_path_buf();
-    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
-        file =
-            client_child(&file, part, active)?.ok_or_else(|| format!("声音文件不存在: {path}"))?;
+    let mut parts = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .peekable();
+    while let Some(part) = parts.next() {
+        let matches_type = if parts.peek().is_some() {
+            Path::is_dir
+        } else {
+            Path::is_file
+        };
+        file = client_child(&file, part, matches_type, active)?
+            .ok_or_else(|| format!("声音文件不存在: {path}"))?;
     }
     Ok(file)
 }
@@ -386,9 +400,7 @@ impl SoundLibrary {
         };
         let mut config = None;
         for dir in start.ancestors().take(3) {
-            if let Some(xml) = client_child(dir, "audio.xml", &active)?
-                && xml.is_file()
-            {
+            if let Some(xml) = client_child(dir, "audio.xml", Path::is_file, &active)? {
                 config = Some((dir.to_path_buf(), xml));
                 break;
             }
@@ -407,15 +419,24 @@ impl SoundLibrary {
         }
         let raw = std::fs::read(&xml_path).map_err(|e| e.to_string())?;
         let database = SoundDatabase::parse_while(&String::from_utf8_lossy(&raw), &active)?;
-        let mut paths: Vec<_> = client_child(&root, "SoundPacks", &active)?
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("npk")))
-            .collect();
-        paths.sort();
+        let mut paths = Vec::new();
+        if let Some(dir) = client_child(&root, "SoundPacks", Path::is_dir, &active)?
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                if !active() {
+                    return Err("声音索引已取消".into());
+                }
+                let path = entry.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("npk"))
+                {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort_unstable();
         let mut packs = HashMap::new();
         for path in paths {
             if !active() {

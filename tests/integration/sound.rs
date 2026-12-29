@@ -166,6 +166,43 @@ fn loose_sound_prefers_exact_spelling_and_rejects_ambiguous_fallbacks() {
     assert!(lib.decode("HIT.WAV", 0).unwrap_err().contains("冲突"));
 }
 
+#[test]
+fn sound_lookup_ignores_case_aliases_of_the_wrong_type() {
+    use arad_forge::service::sound::SoundLibrary;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("audio.xml")).unwrap();
+    if root.join("Audio.XML").exists() {
+        return; // This filesystem does not support case-distinct siblings.
+    }
+    let wav = super::media_audio::pcm_wav();
+    std::fs::write(
+        root.join("Audio.XML"),
+        r#"<AudioTagDatabase>
+        <EFFECT ID="hit" FILE="Sound/Hit.wav"/>
+        <MUSIC ID="song" FILE="Music/Intro.wav"/>
+        </AudioTagDatabase>"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("SoundPacks"), b"not a directory").unwrap();
+    std::fs::create_dir(root.join("soundpacks")).unwrap();
+    std::fs::write(
+        root.join("soundpacks/Pack.npk"),
+        super::fixtures::build_synthetic_npk(&[("sound/hit.wav", &wav)]),
+    )
+    .unwrap();
+    std::fs::write(root.join("Music"), b"not a directory").unwrap();
+    std::fs::create_dir_all(root.join("mUsIc/Intro.wav")).unwrap();
+    std::fs::write(root.join("mUsIc/INTRO.WAV"), &wav).unwrap();
+    let library = SoundLibrary::open(root).unwrap();
+    for id in ["hit", "song"] {
+        assert_eq!(
+            library.decode(id, 0).unwrap()[0][0].samples,
+            [-32768, 0, 32512, -16384]
+        );
+    }
+}
+
 #[cfg(any(windows, all(target_os = "linux", feature = "gui")))]
 #[test]
 #[ignore = "opens the output device at zero volume"]
